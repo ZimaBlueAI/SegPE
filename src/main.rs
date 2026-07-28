@@ -1,31 +1,40 @@
 use std::{
-    collections::BTreeMap, 
+    collections::{BTreeMap, HashMap},
     fs::create_dir,
-    fs::File, 
-    io::{BufRead, BufReader}, 
-    path::Path, 
-    string::String, 
-    sync::{Arc, Mutex}, thread
+    fs::File,
+    path::Path,
+    sync::Arc,
+    thread,
 };
 use clap::Parser;
-use std::sync::mpsc::Sender;
+use std::io::Write;
+use std::sync::mpsc::SyncSender;
 use memmap2::MmapOptions;
-use flate2::read::GzDecoder;
-use std::collections::HashMap;
-// use needletail::parse_fastx_file;
-use log::{debug,warn,info,error};
-use env_logger;
+use log::{debug, error, info, warn};
 use std::time::Instant;
-use tokio::io::AsyncWriteExt;
 
+mod bgzf;
+#[cfg(feature = "gpu")]
+mod gpu;
+mod matcher;
+mod simd;
 mod utils;
-pub use utils::{TrimConfig, InputConfig};
+pub use utils::{InputConfig, TrimConfig};
+use matcher::{approx_contains, bounded_edit_distance, VariantIndex};
 use utils::*;
+
+// The pipeline is allocation-bound rather than compute-bound: even after moving
+// records into byte arenas, the output buffers and channel traffic keep the
+// allocator busy. glibc malloc serialises those on its arena locks, which is
+// what kept thread scaling flat past ~4 threads. mimalloc has per-thread heaps
+// and is portable across Linux/macOS/Windows and x86_64/aarch64.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser, Debug)]
 #[command(
     author = "BENM",
-    version = "version 0.1.16",
+    version = "version 0.2.0",
     about = "SegPE: a simple program for classifing and separating PE/SE FASTQ after removing adapters via adapter-index seq",
     long_about = "Algorithmic ideas of SegPE:
     - Exact match search: This is a more direct method for finding exact matches of artificial sequences.
@@ -39,7 +48,6 @@ use utils::*;
     - Use Multi-threads, SIMD and AsyncIO to handle large amounts of data.
     "
 )]
-
 struct Args {
     /// Path of 5' artificial fasta file
     #[arg(long)]
@@ -120,8 +128,8 @@ struct Args {
     #[arg(long, default_value_t = 50)]
     length_offset: usize,
 
-     /// Number of cucurrency threads
-     #[arg(short, long, default_value_t = 8)]
+    /// Number of cucurrency threads
+    #[arg(short, long, default_value_t = 8)]
     num_threads: usize,
 
     /// batch size of reads, which every thread need to handle
@@ -139,102 +147,1077 @@ struct Args {
     /// Path of output directory
     #[arg(short, long, default_value_t = String::from("./"))]
     outdir: String,
+
+    /// What to do with a read whose 5' adapter is equally close to adapters carrying
+    /// different index labels, so the assignment is a tie-break rather than evidence.
+    /// `report` (default) keeps the current assignment and counts them, `separate`
+    /// writes them to their own `_ambiguous` files, `unclassified` treats them as
+    /// unmatched. All three log the totals.
+    #[arg(long, default_value_t = String::from("report"))]
+    ambiguous: String,
+
+    /// Cap on RAM held in flight, in MiB. 0 derives a budget from what the OS
+    /// reports as available, keeping half of it free for anything else running.
+    #[arg(long, default_value_t = 0)]
+    max_mem: usize,
+
+    /// Compute device for anchored 5' adapter matching.
+    /// `auto` uses the GPU only when the CPU variant index could not be built,
+    /// `gpu` forces it, `cpu` never uses it. Requires --features gpu; without
+    /// that feature anything but `cpu` just warns and continues on the CPU.
+    #[arg(long, default_value_t = String::from("auto"))]
+    device: String,
 }
 
-#[derive(Clone)]
-struct PEreads {
-    read1_name: String,
-    read1_vec: Vec<String>,
-    read2_name: String,
-    read2_vec: Vec<String>
+// ---------------------------------------------------------------------------
+// String interning
+//
+// Classification labels and adapter ids used to be cloned as `String` on every
+// candidate lookup inside the per-read loop. They are interned once at startup
+// and passed around as `u16` from then on.
+// ---------------------------------------------------------------------------
+
+type NameId = u16;
+/// Reserved id for "no classification", rendered as `unclassified` in filenames.
+const NAME_NONE: NameId = 0;
+
+/// How to handle an anchored match that was decided by a tie-break.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AmbiguityPolicy {
+    /// Keep the deterministic winner; only count the occurrences.
+    Report,
+    /// Send the read to its own `_ambiguous` output instead of guessing.
+    Separate,
+    /// Treat it as if nothing matched.
+    Unclassified,
 }
 
-// merge PE
-fn merge_pe(pair: (Vec<String>, Vec<String>), seed_length: usize,
-    error_tolerance: u8,match_score: i8, mismatch_score: i8,
-    gap_open_score: i8, gap_extend_score: i8) -> (Vec<String>, Vec<String>) {
-    let reads1 = pair.0.clone();
-    let reads2 = pair.1.clone();
-    let mut new_read1: Vec<String> = Vec::new();
-    let mut new_read2: Vec<String> = Vec::new();
-    for i in 0..reads2.len()/4 {
-        new_read1.push(reads1[i*4+0].clone());
-        new_read1.push(reads1[i*4+1].clone());
-        new_read1.push(reads1[i*4+2].clone());
-        new_read1.push(reads1[i*4+3].clone());
-        new_read2.push(reads2[i*4+0].clone());
-        new_read2.push(reads2[i*4+1].clone());
-        new_read2.push(reads2[i*4+2].clone());
-        new_read2.push(reads2[i*4+3].clone());
+impl AmbiguityPolicy {
+    fn parse(s: &str) -> AmbiguityPolicy {
+        match s {
+            "separate" => AmbiguityPolicy::Separate,
+            "unclassified" => AmbiguityPolicy::Unclassified,
+            "report" => AmbiguityPolicy::Report,
+            other => {
+                warn!("unknown --ambiguous '{}', using report", other);
+                AmbiguityPolicy::Report
+            }
+        }
+    }
+}
 
-        let read1 = &reads1[i*4+1];
-        let read1_len = read1.len();
-        // 使用优化的反向互补
-        let read2_rc = fast_reverse_complement(&reads2[i*4+1]);
-        let read2_len = read2_rc.len();
-        let qual2_r: String = reverse(&reads2[i*4+3]);
-        // let mut right_trim_pos = read_len;
-        // 从read2_rc 5'端第一个碱基开始到第二个碱基（只允许一个错配）取seed_length长度的序列在read1中查找是否有匹配的位置
-        let mut score = 0;
+#[derive(Default)]
+struct Interner {
+    names: Vec<String>,
+    index: HashMap<String, NameId>,
+}
+
+impl Interner {
+    fn new() -> Interner {
+        let mut it = Interner::default();
+        it.intern(""); // NAME_NONE
+        it
+    }
+
+    fn intern(&mut self, s: &str) -> NameId {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.names.len() as NameId;
+        self.names.push(s.to_string());
+        self.index.insert(s.to_string(), id);
+        id
+    }
+
+    fn get(&self, s: &str) -> Option<NameId> {
+        self.index.get(s).copied()
+    }
+
+    #[inline]
+    fn name(&self, id: NameId) -> &str {
+        &self.names[id as usize]
+    }
+
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+}
+
+/// Which output stream a record belongs to.
+const VAR_MATE1: usize = 0;
+const VAR_MATE2: usize = 1;
+const VAR_MERGED: usize = 2;
+const VAR_COUNT: usize = 3;
+
+/// Maps `(classification, variant)` to a dense output-file id so the hot loop
+/// never formats a filename. Previously every read did two `format!` calls.
+struct OutputFiles {
+    paths: Vec<String>,
+}
+
+impl OutputFiles {
+    fn build(interner: &Interner, prefix1: &str, prefix2: &str) -> OutputFiles {
+        let mut paths = Vec::with_capacity(interner.len() * VAR_COUNT);
+        for id in 0..interner.len() {
+            let cls = &interner.names[id];
+            let plain = if cls.is_empty() { "unclassified" } else { cls.as_str() };
+            paths.push(format!("{}_{}.fastq", prefix1, plain));
+            paths.push(if prefix2.is_empty() {
+                String::new()
+            } else {
+                format!("{}_{}.fastq", prefix2, plain)
+            });
+            // A merged pair keeps the plain `unclassified` name when it has no
+            // classification, matching the original suffix logic.
+            let merged = if cls.is_empty() {
+                "unclassified".to_string()
+            } else {
+                format!("{}_merged", cls)
+            };
+            paths.push(format!("{}_{}.fastq", prefix1, merged));
+        }
+        OutputFiles { paths }
+    }
+
+    #[inline]
+    fn id(&self, cls: NameId, variant: usize) -> u32 {
+        cls as u32 * VAR_COUNT as u32 + variant as u32
+    }
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+}
+
+/// Everything the classifier needs, resolved to interned ids and byte slices.
+struct Refs {
+    /// Exact 5' adapter sequence -> classification. Covers adapters the variant
+    /// index cannot hold (wrong length, or containing ambiguity codes).
+    five_artificial_idx_map: BTreeMap<Vec<u8>, NameId>,
+    /// Every sequence within `error_tolerance` substitutions of an anchored 5'
+    /// adapter, mapped to that adapter's id.
+    five_variant_index: Option<VariantIndex>,
+    /// adapter id -> classification carried by that adapter.
+    five_adapter_cls: Vec<NameId>,
+    /// Anchored adapters as 2-bit packed words, and the adapter id for each,
+    /// in the order the variant index and the GPU kernel both use.
+    five_packed: Vec<u32>,
+    five_packed_ids: Vec<NameId>,
+    /// Iterated in key order, so it stays a sorted vector rather than a hash map.
+    five_index_map: Vec<(Vec<u8>, NameId, SeqMatcher)>,
+    three_index_map: Vec<(Vec<u8>, NameId, SeqMatcher)>,
+    three_artificial_len: usize,
+    /// seed -> [(adapter id, offset of the seed inside that adapter)]
+    five_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>>,
+    three_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>>,
+    /// adapter id -> adapter sequence, indexed by interned id.
+    five_seq_by_id: Vec<Option<Vec<u8>>>,
+    three_seq_by_id: Vec<Option<Vec<u8>>>,
+    five_art_length: usize,
+    /// Label given to adapters that carry no recognisable index sequence.
+    unknown_id: NameId,
+    /// Label used when `--ambiguous separate` diverts a tie-broken read.
+    ambiguous_id: NameId,
+    /// What to do when the anchored match was a tie-break.
+    ambiguity: AmbiguityPolicy,
+}
+
+/// Per-read classification outcome.
+#[derive(Clone, Copy, Default)]
+struct Cls {
+    five: NameId,
+    three: NameId,
+}
+
+// ---------------------------------------------------------------------------
+// Output buffering
+// ---------------------------------------------------------------------------
+
+struct OutChunk {
+    file_id: u32,
+    bytes: Vec<u8>,
+}
+
+/// Per-worker output accumulation. Records are appended as raw bytes straight
+/// out of the read arena, so nothing is re-encoded on the way to the writer.
+///
+/// Chunks are routed to one of several writer threads by file id, so no two
+/// writers ever contend for the same file and none of them serialises the whole
+/// output stream.
+struct OutBufs {
+    bufs: Vec<Vec<u8>>,
+    total: usize,
+    per_file_limit: usize,
+    total_limit: usize,
+    txs: Vec<SyncSender<OutChunk>>,
+}
+
+impl OutBufs {
+    fn new(n_files: usize, txs: Vec<SyncSender<OutChunk>>, mem: &MemBudget) -> OutBufs {
+        OutBufs {
+            bufs: (0..n_files).map(|_| Vec::new()).collect(),
+            total: 0,
+            per_file_limit: mem.out_per_file,
+            total_limit: mem.out_total,
+            txs,
+        }
+    }
+
+    #[inline]
+    fn push_record(&mut self, file_id: u32, blk: &ReadBlock, rec: &Rec) {
+        let buf = &mut self.bufs[file_id as usize];
+        let before = buf.len();
+        for span in [rec.name, rec.seq, rec.plus, rec.qual] {
+            buf.extend_from_slice(blk.get(span));
+            buf.push(b'\n');
+        }
+        self.total += buf.len() - before;
+        if buf.len() >= self.per_file_limit {
+            self.flush_one(file_id as usize);
+        }
+        if self.total >= self.total_limit {
+            self.flush_all();
+        }
+    }
+
+    fn flush_one(&mut self, i: usize) {
+        if self.bufs[i].is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.bufs[i]);
+        self.total -= bytes.len();
+        let shard = i % self.txs.len();
+        let _ = self.txs[shard].send(OutChunk {
+            file_id: i as u32,
+            bytes,
+        });
+    }
+
+    fn flush_all(&mut self) {
+        for i in 0..self.bufs.len() {
+            self.flush_one(i);
+        }
+        self.total = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Merging overlapping pairs
+// ---------------------------------------------------------------------------
+
+/// Merge pairs whose mates overlap, keeping the higher-quality base per column.
+///
+/// Overlap acceptance is an edit-distance test now, so the alignment scoring
+/// knobs (`--match-score` and friends) no longer take part here.
+fn merge_pe(
+    blk1: &mut ReadBlock,
+    blk2: &mut ReadBlock,
+    seed_length: usize,
+    error_tolerance: u8,
+) {
+    let n = blk2.recs.len().min(blk1.recs.len());
+    // Scratch reused across the whole block: the reverse complement, the
+    // reversed quality string and the seed hit list used to allocate per read.
+    let mut rc_buf: Vec<u8> = Vec::new();
+    let mut qual_rev: Vec<u8> = Vec::new();
+    let mut match_pos: Vec<i16> = Vec::new();
+
+    for i in 0..n {
+        let r1 = blk1.recs[i];
+        let r2 = blk2.recs[i];
+        let read1_len = r1.seq.len as usize;
+
+        simd::reverse_complement_into(blk2.get(r2.seq), &mut rc_buf);
+        let read2_len = rc_buf.len();
+        simd::reverse_into(blk2.get(r2.qual), &mut qual_rev);
+
+        if read2_len < seed_length {
+            continue;
+        }
+
+        let mut merged = false;
         for j in 0..2 {
-            let seed = &read2_rc[j..j+seed_length];
-            // 使用优化的序列搜索
-            let match_pos = fast_sequence_search(&read1, seed);
-            // 如果找到了匹配的位置，则将read1中的从第pos-j碱基到3‘端的序列，标记长度为overlapping_len，与read2_rc从开始到overlapping_len序列进行Smith-Waterman比对,
-            // 如果比对的错误率小于阈值，则将read1中的第pos-j碱基与read2_rc中的第0碱基对齐合并
-            if match_pos.len() > 0 {
-                for pos in match_pos {
-                    if pos != -1i16 && pos >= j as i16 {
-                        let pos_usize = pos as usize;
-                        let overlapping_len = read1_len - pos_usize + j;
-                        // score = sw_align(&read1[pos_usize-j..], &read2_rc[..overlapping_len], match_score, mismatch_score, gap_open_score, gap_extend_score);
-                        if overlapping_len<read2_len{
-                            let res = block_align(&read1[pos_usize-j..], &read2_rc[..overlapping_len], match_score, mismatch_score, gap_open_score, gap_extend_score);
-                            if res.score > overlapping_len as i32 - error_tolerance as i32 {
-                                score = res.score;
-                                let (seq1_new, qual1_new) = merge_pe_by_qual(&read1, &read2_rc, &reads1[i*4+3], &qual2_r, pos_usize-j);
-                                new_read1[i*4+0]=new_read1[i*4+0].trim_end().to_owned() + " merged";
-                                new_read1[i*4+1] = seq1_new;
-                                new_read1[i*4+3] = qual1_new;
-                                new_read2[i*4+0] = "".to_string();
-                                new_read2[i*4+1] = "".to_string();
-                                new_read2[i*4+2] = "".to_string();
-                                new_read2[i*4+3] = "".to_string();
-                                break;
-                            }
-                        }
+            if j + seed_length > read2_len {
+                break;
+            }
+            find_subseq_rev(blk1.get(r1.seq), &rc_buf[j..j + seed_length], &mut match_pos);
+            if match_pos.is_empty() {
+                continue;
+            }
+            for k in 0..match_pos.len() {
+                let pos = match_pos[k];
+                if pos == -1i16 || pos < j as i16 {
+                    continue;
+                }
+                let pos_usize = pos as usize;
+                let overlapping_len = read1_len - pos_usize + j;
+                if overlapping_len >= read2_len {
+                    continue;
+                }
+                // Overlap acceptance uses the same "at most `error_tolerance`
+                // edits" rule as adapter matching. The previous block-aligner
+                // score threshold was stricter than the flag name implies: with
+                // match +1 / mismatch -1, `d` mismatches score `len - 2d`, so
+                // requiring `score > len - et` admits fewer than `et / 2` of
+                // them — at the default `et = 1`, only exact overlaps merged.
+                if bounded_edit_distance(
+                    &blk1.get(r1.seq)[pos_usize - j..],
+                    &rc_buf[..overlapping_len],
+                    error_tolerance as usize,
+                )
+                .is_some()
+                {
+                    let (seq_new, qual_new) = merge_pe_by_qual(
+                        blk1.get(r1.seq),
+                        &rc_buf,
+                        blk1.get(r1.qual),
+                        &qual_rev,
+                        pos_usize - j,
+                    );
+                    let mut name = Vec::new();
+                    let raw = blk1.get(r1.name);
+                    name.extend_from_slice(&raw[..trim_end_len(raw)]);
+                    name.extend_from_slice(b" merged");
 
+                    let name_span = blk1.intern(&name);
+                    let seq_span = blk1.intern(&seq_new);
+                    let qual_span = blk1.intern(&qual_new);
+                    blk1.recs[i].name = name_span;
+                    blk1.recs[i].seq = seq_span;
+                    blk1.recs[i].qual = qual_span;
+
+                    // An emptied mate-2 record is the "this pair was merged" marker.
+                    blk2.recs[i] = Rec::default();
+                    merged = true;
+                    break;
+                }
+            }
+            if merged {
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+/// Classify and trim one block in place.
+///
+/// `ext` is an overlay of adapter prefixes learned from earlier reads. It used
+/// to be a full clone of the base map per batch; the overlay only holds the new
+/// entries and is consulted before the base map, which is equivalent.
+fn classify_block(
+    refs: &Refs,
+    index_map_bool: bool,
+    blk: &mut ReadBlock,
+    align_config: &AlignConfig,
+    trim_config: &TrimConfig,
+    do_trim: bool,
+    cls_out: &mut Vec<Cls>,
+    ext: &mut HashMap<Vec<u8>, (NameId, u32)>,
+    lowquality_id: NameId,
+    ambiguous_hits: &mut u64,
+    // Per-read anchored adapter ids resolved elsewhere (the GPU kernel), or
+    // `None` to resolve them here.
+    precomputed: Option<&[NameId]>,
+) {
+    cls_out.clear();
+    cls_out.reserve(blk.recs.len());
+    let five_art_length = refs.five_art_length;
+    let seed_len = align_config.seed_len;
+    let et = align_config.error_tolerance as usize;
+
+    for i in 0..blk.recs.len() {
+        let rec = blk.recs[i];
+        let read_len = rec.seq.len as usize;
+        let mut cls5: NameId = NAME_NONE;
+        let mut cls3: NameId = NAME_NONE;
+        let mut left_trim_pos = 0usize;
+        let mut right_trim_pos = read_len;
+        let mut cls5_bool = false;
+
+        // Anchored 5' adapter. The variant index resolves the adapter — exact or
+        // within `error_tolerance` substitutions — in a single hash probe, which
+        // is what the seed scan below used to attempt one candidate at a time.
+        // Whether the anchored match was decided by a tie-break; needed again below,
+        // where it keeps the guess out of the learned-prefix overlay.
+        let mut tie_break = false;
+        if read_len > five_art_length {
+            let prefix = &blk.get(rec.seq)[..five_art_length];
+            // The overlay carries the trim it was recorded with; an anchored
+            // index hit always trims exactly `five_art_length`.
+            let hit = ext.get(prefix).copied().or_else(|| {
+                let cls = match precomputed {
+                    Some(pre) if pre[i] != NAME_NONE => {
+                        Some(refs.five_adapter_cls[pre[i] as usize])
+                    }
+                    Some(_) => refs.five_artificial_idx_map.get(prefix).copied(),
+                    None => match refs.five_variant_index.as_ref().and_then(|ix| ix.lookup(prefix)) {
+                        Some((adapter, ambiguous)) => {
+                            tie_break = ambiguous;
+                            Some(refs.five_adapter_cls[adapter as usize])
+                        }
+                        None => refs.five_artificial_idx_map.get(prefix).copied(),
+                    },
+                };
+                cls.map(|c| (c, five_art_length as u32))
+            });
+            if let Some((id, trim)) = hit {
+                left_trim_pos = trim as usize;
+                cls5 = id;
+                cls5_bool = true;
+                if tie_break {
+                    *ambiguous_hits += 1;
+                    match refs.ambiguity {
+                        AmbiguityPolicy::Report => {}
+                        AmbiguityPolicy::Separate => cls5 = refs.ambiguous_id,
+                        AmbiguityPolicy::Unclassified => {
+                            cls5 = NAME_NONE;
+                            cls5_bool = false;
+                            left_trim_pos = 0;
+                        }
                     }
                 }
-                if score>0{
+            }
+        }
+
+        // Was the anchored prefix a question the variant index could answer? If
+        // it was, and the probe still missed, then no equal-length adapter sits
+        // within `et` substitutions of it.
+        let anchored_settled = read_len > five_art_length
+            && et < 2
+            && matcher::pack2bit(&blk.get(rec.seq)[..five_art_length]).is_some()
+            && (precomputed.is_some()
+                || refs
+                    .five_variant_index
+                    .as_ref()
+                    .is_some_and(|ix| ix.max_err >= et));
+
+        // Fallback for adapters the index cannot cover: a different length, an
+        // ambiguity code, or an indel rather than a substitution.
+        if !cls5_bool && read_len > seed_len && !refs.five_art_seed_map.is_empty() {
+            let mut best_d = usize::MAX;
+            let mut done = false;
+            for j in 0..1 + et {
+                if j + seed_len >= read_len {
+                    continue;
+                }
+                let seed = &blk.get(rec.seq)[j..j + seed_len];
+                let Some(candidates) = refs.five_art_seed_map.get(seed) else {
+                    continue;
+                };
+                for &(map_id5, pos) in candidates {
+                    let Some(art_seq) = refs.five_seq_by_id[map_id5 as usize].as_ref() else {
+                        continue;
+                    };
+                    let pos = pos as usize;
+                    let overlapping_len = art_seq.len() - pos + j;
+                    // An equal-length candidate can only reach edit distance 1
+                    // through substitutions, and those were already ruled out by
+                    // the index probe. (At two or more errors an insertion and a
+                    // deletion can cancel out, so the check has to run.)
+                    if anchored_settled
+                        && art_seq.len() == five_art_length
+                        && overlapping_len == art_seq.len()
+                    {
+                        continue;
+                    }
+                    if overlapping_len < read_len && overlapping_len >= seed_len {
+                        let cand = &blk.get(rec.seq)[..overlapping_len];
+                        if let Some(d) = bounded_edit_distance(art_seq, cand, et) {
+                            if d < best_d {
+                                best_d = d;
+                                cls5 = refs.five_adapter_cls[map_id5 as usize];
+                                cls5_bool = true;
+                                left_trim_pos = overlapping_len;
+                                if d == 0 {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if done {
                     break;
                 }
             }
         }
-    }
 
-    (new_read1, new_read2)
+        // The adapter region was located but carries no recognisable index, so
+        // read the index sequence straight out of it. The original guard here
+        // was `!cls5_bool && max_score5 > 0`, which could never hold because the
+        // two were only ever set together.
+        if index_map_bool
+            && left_trim_pos > 0
+            && (cls5 == NAME_NONE || cls5 == refs.unknown_id)
+            && !refs.five_index_map.is_empty()
+        {
+            let map_artseq = &blk.get(rec.seq)[..left_trim_pos];
+            if map_artseq.len() >= seed_len {
+                for (idx_seq, idx_id, _matcher) in &refs.five_index_map {
+                    // Genuinely error-tolerant now: the previous
+                    // sparse_align call used the full index length as its
+                    // k-mer size, so it could only score an exact
+                    // occurrence and duplicated the literal check above.
+                    if approx_contains(map_artseq, idx_seq, et).is_some() {
+                        cls5 = *idx_id;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3' adapter
+        let mut found3 = false;
+        if refs.three_artificial_len > 0 && read_len > seed_len {
+            let mut best_d = usize::MAX;
+            let mut done = false;
+            for j in 0..1 + et {
+                if read_len <= seed_len + j {
+                    continue;
+                }
+                let seed = &blk.get(rec.seq)[read_len - seed_len - j..read_len - j];
+                let Some(candidates) = refs.three_art_seed_map.get(seed) else {
+                    continue;
+                };
+                for &(map_id3, pos) in candidates {
+                    let Some(art_seq) = refs.three_seq_by_id[map_id3 as usize].as_ref() else {
+                        continue;
+                    };
+                    let pos = pos as usize;
+                    let overlapping_len = pos + seed_len + j;
+                    if overlapping_len >= seed_len
+                        && overlapping_len <= art_seq.len()
+                        && read_len > seed_len + j + pos
+                    {
+                        // reference and query must both be `overlapping_len` long:
+                        // `pos` is already counted inside overlapping_len, adding it again
+                        // leaves a `pos`-base overhang that the alignment would pay for
+                        let cand = &blk.get(rec.seq)[read_len - seed_len - j - pos..];
+                        if let Some(d) = bounded_edit_distance(&art_seq[0..overlapping_len], cand, et)
+                        {
+                            if d < best_d {
+                                best_d = d;
+                                found3 = true;
+                                right_trim_pos = read_len - seed_len - j - pos;
+                                if d == 0 {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+
+        if index_map_bool && found3 && !refs.three_index_map.is_empty() {
+            let map_artseq = &blk.get(rec.seq)[right_trim_pos..];
+            if map_artseq.len() >= seed_len {
+                for (idx_seq, idx_id, _matcher) in &refs.three_index_map {
+                    // Genuinely error-tolerant now: the previous
+                    // sparse_align call used the full index length as its
+                    // k-mer size, so it could only score an exact
+                    // occurrence and duplicated the literal check above.
+                    if approx_contains(map_artseq, idx_seq, et).is_some() {
+                        cls3 = *idx_id;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if trim_config.trim_name {
+            let raw = blk.get(rec.name);
+            let keep = trim_end_len(raw);
+            let mut buf = Vec::with_capacity(keep + 32);
+            buf.extend_from_slice(&raw[..keep]);
+            if left_trim_pos > 0 && right_trim_pos < read_len {
+                buf.extend_from_slice(
+                    format!(" |trimed:0..{},{}..end", left_trim_pos, right_trim_pos).as_bytes(),
+                );
+            } else if left_trim_pos > 0 {
+                buf.extend_from_slice(format!(" |trimed:0..{}", left_trim_pos).as_bytes());
+            } else if right_trim_pos < read_len {
+                buf.extend_from_slice(format!(" |trimed:{}..end", right_trim_pos).as_bytes());
+            }
+            if buf.len() != raw.len() {
+                let s = blk.intern(&buf);
+                blk.recs[i].name = s;
+            }
+        }
+
+        if cls5 != NAME_NONE && read_len > five_art_length && !tie_break {
+            let prefix = &blk.get(blk.recs[i].seq)[..five_art_length];
+            if !refs.five_artificial_idx_map.contains_key(prefix) && !ext.contains_key(prefix) {
+                ext.insert(prefix.to_vec(), (cls5, left_trim_pos as u32));
+            }
+        }
+
+        // Trim the adapter by narrowing the spans; no bytes move.
+        blk.recs[i].seq = blk.recs[i].seq.slice(left_trim_pos, right_trim_pos);
+        blk.recs[i].qual = blk.recs[i].qual.slice(left_trim_pos, right_trim_pos);
+
+        if do_trim {
+            let rec_now = blk.recs[i];
+            let trimmer = LowQualityControlTrimmer;
+            let result = trimmer.trim_low_quality(
+                blk.get(rec_now.seq),
+                blk.get(rec_now.qual),
+                trim_config,
+            );
+            match result {
+                Some((ltrim, rtrim_end)) => {
+                    let orig_len = rec_now.seq.len as usize;
+                    let rtrim = orig_len - rtrim_end;
+                    blk.recs[i].seq = rec_now.seq.slice(ltrim, rtrim_end);
+                    blk.recs[i].qual = rec_now.qual.slice(ltrim, rtrim_end);
+                    if trim_config.trim_name {
+                        let raw = blk.get(blk.recs[i].name);
+                        let keep = trim_end_len(raw);
+                        let new_len = blk.recs[i].seq.len as usize;
+                        let mut buf = Vec::with_capacity(keep + 32);
+                        buf.extend_from_slice(&raw[..keep]);
+                        buf.extend_from_slice(
+                            format!(" |lowqual_trim:{}..{}", ltrim, new_len - rtrim).as_bytes(),
+                        );
+                        let s = blk.intern(&buf);
+                        blk.recs[i].name = s;
+                    }
+                    cls_out.push(Cls { five: cls5, three: cls3 });
+                }
+                None => {
+                    cls_out.push(Cls {
+                        five: lowquality_id,
+                        three: lowquality_id,
+                    });
+                }
+            }
+        } else {
+            cls_out.push(Cls { five: cls5, three: cls3 });
+        }
+    }
 }
 
-fn fastmap_five_art_idx(five_artificial_map: &BTreeMap<Vec<u8>, String>, five_index_map: &BTreeMap<Vec<u8>, String>) -> (usize, BTreeMap<Vec<u8>, String>) {
+#[inline]
+fn get_classification(cls1: Cls, cls2: Cls, idx_loc: u8, is_merged: bool) -> NameId {
+    if is_merged {
+        if idx_loc & 0b1 == 0b1 && cls1.five != NAME_NONE {
+            cls1.five
+        } else if idx_loc & 0b1 == 0b1 && cls1.three != NAME_NONE {
+            cls1.three
+        } else {
+            NAME_NONE
+        }
+    } else if cls1.five != NAME_NONE && cls2.five != NAME_NONE && (idx_loc & 0b01 == 0b01 || idx_loc & 0b10 == 0b10) {
+        if idx_loc & 0b01 == 0b01 {
+            cls1.five
+        } else if idx_loc & 0b10 == 0b10 {
+            cls2.five
+        } else {
+            NAME_NONE
+        }
+    } else if cls1.five != NAME_NONE && cls2.five == NAME_NONE && idx_loc & 0b01 == 0b01 {
+        cls1.five
+    } else if cls1.five == NAME_NONE && cls2.five != NAME_NONE && idx_loc & 0b10 == 0b10 {
+        cls2.five
+    } else {
+        NAME_NONE
+    }
+}
+
+/// The anchored-matcher device in use. Without `--features gpu` only the CPU
+/// variant exists, so the call sites stay identical either way.
+#[derive(Default)]
+pub struct Device {
+    #[cfg(feature = "gpu")]
+    pub gpu: Option<std::sync::Arc<gpu::GpuMatcher>>,
+}
+
+impl Device {
+    #[cfg(feature = "gpu")]
+    fn is_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+    #[cfg(not(feature = "gpu"))]
+    fn is_gpu(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "gpu")]
+    fn clone_handle(&self) -> Device {
+        Device {
+            gpu: self.gpu.clone(),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    fn clone_handle(&self) -> Device {
+        Device::default()
+    }
+
+    /// Pick a device from `--device` and what the machine actually offers.
+    /// `auto` only reaches for the GPU when the CPU variant index was not
+    /// built, which is the regime where brute-force matching is the fallback.
+    fn select(choice: &str, refs: &Refs, max_err: u32) -> Device {
+        let want_gpu = match choice {
+            "cpu" => false,
+            "gpu" => true,
+            "auto" => refs.five_variant_index.is_none() && !refs.five_packed.is_empty(),
+            other => {
+                warn!("unknown --device '{}', using cpu", other);
+                false
+            }
+        };
+        if !want_gpu {
+            return Device::default();
+        }
+
+        #[cfg(feature = "gpu")]
+        {
+            match gpu::GpuMatcher::new(&refs.five_packed, max_err) {
+                Some(g) => {
+                    info!(
+                        "GPU anchored matcher active: {} ({} adapters, <= {} errors)",
+                        g.info(),
+                        refs.five_packed.len(),
+                        max_err
+                    );
+                    return Device {
+                        gpu: Some(std::sync::Arc::new(g)),
+                    };
+                }
+                None => {
+                    warn!("no usable GPU adapter found; falling back to the CPU");
+                    return Device::default();
+                }
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = max_err;
+            warn!("--device {} requested but this build lacks --features gpu; using the CPU", choice);
+            Device::default()
+        }
+    }
+}
+
+/// Resolve every read's anchored 5' adapter on the GPU, returning one adapter
+/// id per record (`NAME_NONE` when nothing was within the error budget).
+#[cfg(feature = "gpu")]
+fn gpu_prefix_match(
+    refs: &Refs,
+    dev: &Device,
+    blk: &ReadBlock,
+    packed: &mut Vec<u32>,
+    raw: &mut Vec<u32>,
+    out: &mut Vec<NameId>,
+) {
+    let Some(g) = dev.gpu.as_ref() else { return };
+    let l = refs.five_art_length;
+    packed.clear();
+    packed.reserve(blk.recs.len());
+    for rec in &blk.recs {
+        let seq = blk.get(rec.seq);
+        // Reads too short, or carrying an N in the prefix, get a key no adapter
+        // can match; they fall through to the CPU paths as before.
+        let key = if seq.len() > l {
+            matcher::pack2bit(&seq[..l]).map(|k| k as u32)
+        } else {
+            None
+        };
+        packed.push(key.unwrap_or(u32::MAX));
+    }
+    g.match_batch(packed, raw);
+    out.clear();
+    out.reserve(blk.recs.len());
+    for (i, &a) in raw.iter().enumerate() {
+        let unusable = packed[i] == u32::MAX;
+        if unusable || a == gpu::NO_MATCH {
+            out.push(NAME_NONE);
+        } else {
+            out.push(refs.five_packed_ids[a as usize]);
+        }
+    }
+}
+
+/// Per-worker scratch, reused across blocks so the hot loop allocates nothing.
+struct WorkerState {
+    cls1: Vec<Cls>,
+    cls2: Vec<Cls>,
+    ext: HashMap<Vec<u8>, (NameId, u32)>,
+    out: OutBufs,
+    ambiguous_hits: u64,
+    #[cfg(feature = "gpu")]
+    gpu_packed: Vec<u32>,
+    #[cfg(feature = "gpu")]
+    gpu_raw: Vec<u32>,
+    #[cfg(feature = "gpu")]
+    gpu_pre1: Vec<NameId>,
+    #[cfg(feature = "gpu")]
+    gpu_pre2: Vec<NameId>,
+}
+
+fn process_pair(
+    refs: &Refs,
+    files: &OutputFiles,
+    mut blk1: ReadBlock,
+    mut blk2: ReadBlock,
+    st: &mut WorkerState,
+    input_config: &InputConfig,
+    align_config: &AlignConfig,
+    trim_config: &TrimConfig,
+    lowquality_id: NameId,
+    dev: &Device,
+) {
+    let start = Instant::now();
+    let idx_loc = input_config.idx_loc;
+    let pe = !blk2.recs.is_empty();
+
+    if pe && input_config.merge_pe {
+        merge_pe(
+            &mut blk1,
+            &mut blk2,
+            align_config.seed_len,
+            align_config.error_tolerance,
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    if dev.is_gpu() {
+        gpu_prefix_match(
+            refs,
+            dev,
+            &blk1,
+            &mut st.gpu_packed,
+            &mut st.gpu_raw,
+            &mut st.gpu_pre1,
+        );
+    }
+    #[cfg(feature = "gpu")]
+    let pre1: Option<&[NameId]> = if dev.is_gpu() { Some(&st.gpu_pre1) } else { None };
+    #[cfg(not(feature = "gpu"))]
+    let pre1: Option<&[NameId]> = None;
+
+    st.ext.clear();
+    classify_block(
+        refs,
+        idx_loc & 0b1 == 0b1,
+        &mut blk1,
+        align_config,
+        trim_config,
+        trim_config.trim_bool,
+        &mut st.cls1,
+        &mut st.ext,
+        lowquality_id,
+        &mut st.ambiguous_hits,
+        pre1,
+    );
+
+    if pe {
+        #[cfg(feature = "gpu")]
+        if dev.is_gpu() {
+            gpu_prefix_match(
+                refs,
+                dev,
+                &blk2,
+                &mut st.gpu_packed,
+                &mut st.gpu_raw,
+                &mut st.gpu_pre2,
+            );
+        }
+        #[cfg(feature = "gpu")]
+        let pre2: Option<&[NameId]> = if dev.is_gpu() { Some(&st.gpu_pre2) } else { None };
+        #[cfg(not(feature = "gpu"))]
+        let pre2: Option<&[NameId]> = None;
+
+        st.ext.clear();
+        classify_block(
+            refs,
+            idx_loc & 0b10 == 0b10,
+            &mut blk2,
+            align_config,
+            trim_config,
+            trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some(),
+            &mut st.cls2,
+            &mut st.ext,
+            lowquality_id,
+            &mut st.ambiguous_hits,
+            pre2,
+        );
+
+        for i in 0..st.cls1.len() {
+            let is_merged = blk2.recs[i].seq.is_empty();
+            let cls = get_classification(st.cls1[i], st.cls2[i], idx_loc, is_merged);
+            if is_merged {
+                st.out
+                    .push_record(files.id(cls, VAR_MERGED), &blk1, &blk1.recs[i]);
+            } else {
+                st.out
+                    .push_record(files.id(cls, VAR_MATE1), &blk1, &blk1.recs[i]);
+                st.out
+                    .push_record(files.id(cls, VAR_MATE2), &blk2, &blk2.recs[i]);
+            }
+        }
+    } else {
+        for i in 0..st.cls1.len() {
+            let c = st.cls1[i];
+            let cls = if idx_loc & 0b1 == 0b1 && c.five != NAME_NONE {
+                c.five
+            } else if idx_loc & 0b1 == 0b1 && c.three != NAME_NONE {
+                c.three
+            } else {
+                NAME_NONE
+            };
+            st.out
+                .push_record(files.id(cls, VAR_MATE1), &blk1, &blk1.recs[i]);
+        }
+    }
+
+    debug!("Time elapsed in process_pair() is: {:?}", start.elapsed());
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+/// One output shard. Unlike the previous version this reports write failures to
+/// the caller instead of logging and continuing, which used to let a full disk
+/// silently truncate the output while the run still reported success.
+///
+/// Chunks arrive already serialised, so the writer only opens files lazily and
+/// pushes bytes; there is nothing here worth an async runtime.
+fn writer_thread(
+    rx: std::sync::mpsc::Receiver<OutChunk>,
+    paths: Arc<Vec<String>>,
+) -> std::io::Result<()> {
+    let mut handles: HashMap<u32, std::fs::File> = HashMap::with_capacity(64);
+
+    for chunk in rx.iter() {
+        if chunk.bytes.is_empty() {
+            continue;
+        }
+        let path = &paths[chunk.file_id as usize];
+        if !handles.contains_key(&chunk.file_id) {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("failed to open {}: {}", path, e))
+                })?;
+            handles.insert(chunk.file_id, f);
+        }
+        let file = handles.get_mut(&chunk.file_id).unwrap();
+        file.write_all(&chunk.bytes).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("failed to write {}: {}", path, e))
+        })?;
+    }
+
+    for (id, mut file) in handles.drain() {
+        file.flush().map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("failed to flush {}: {}", paths[id as usize], e),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Decompress and split one mate into fixed-size blocks on its own thread.
+///
+/// Both mates used to be read from a single thread, which serialised the two
+/// gzip streams; giving each its own thread lets them inflate concurrently.
+/// Blocks hold exactly `reads_per_unit` records (bar the last), so block *i*
+/// from each mate covers the same record range and the pair stays aligned
+/// without any cross-thread coordination.
+fn reader_thread(
+    path: String,
+    reads_per_unit: usize,
+    est_bytes: usize,
+    decode_threads: usize,
+    tx: SyncSender<ReadBlock>,
+) -> std::io::Result<()> {
+    let file = File::open(&path)?;
+    let mmap = Arc::new(unsafe { MmapOptions::new().map(&file)? });
+
+    // BGZF records each member's compressed size in its header, so the members can be
+    // located without inflating and then inflated concurrently. Plain gzip offers no
+    // such index and stays on the single-threaded streaming decoder.
+    let bgzf = bgzf::block_offsets(&mmap[..]);
+    let mut reader: Box<dyn std::io::BufRead> = match bgzf {
+        Some(offsets) => {
+            info!(
+                "{}: BGZF input, {} blocks, {} decode threads",
+                path,
+                offsets.len() - 1,
+                decode_threads
+            );
+            Box::new(std::io::BufReader::with_capacity(
+                262_144,
+                bgzf::BgzfReader::new(Arc::clone(&mmap), offsets, decode_threads),
+            ))
+        }
+        None => {
+            info!("{}: {} input", path, detect_codec(&path, &mmap[..]).name());
+            open_compressed(&path, &mmap[..])
+        }
+    };
+    loop {
+        let mut blk = ReadBlock::with_capacity(est_bytes, reads_per_unit);
+        let n = read_block(&mut *reader, &mut blk, reads_per_unit)?;
+        if n == 0 {
+            break;
+        }
+        let short = n < reads_per_unit;
+        if tx.send(blk).is_err() {
+            break; // consumer went away
+        }
+        if short {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reference preparation
+// ---------------------------------------------------------------------------
+
+fn fastmap_five_art_idx(
+    five_artificial_map: &BTreeMap<Vec<u8>, String>,
+    five_index_map: &BTreeMap<Vec<u8>, String>,
+) -> (usize, BTreeMap<Vec<u8>, String>) {
     let mut five_artificial_idx_map: BTreeMap<Vec<u8>, String> = BTreeMap::new();
     let mut stat_artfical_length: HashMap<usize, i32> = HashMap::new();
+    // Index sequences are literal nucleotide strings; compile the matchers once
+    // instead of rebuilding a regex for each (adapter, index) pair.
+    let idx_matchers: Vec<(SeqMatcher, &String)> = five_index_map
+        .iter()
+        .map(|(seq, id)| (SeqMatcher::new(seq), id))
+        .collect();
+
     for fa_map in five_artificial_map.iter() {
-        let art_seq = String::from_utf8(fa_map.0.clone()).unwrap();
+        let art_seq = fa_map.0;
         let count = stat_artfical_length.entry(art_seq.len()).or_insert(1);
         *count += 1;
-        for idx_map in five_index_map.iter() {
-            let idx_seq = String::from_utf8(idx_map.0.clone()).unwrap();
-            let match_pos = regrex_sarch(&art_seq, &idx_seq);
-            if match_pos.len() > 0 {
-                five_artificial_idx_map.insert(fa_map.0.clone(), idx_map.1.clone());
+        for (matcher, idx_id) in &idx_matchers {
+            if matcher.is_match(art_seq) {
+                five_artificial_idx_map.insert(fa_map.0.clone(), (*idx_id).clone());
                 break;
             }
         }
-        if !five_artificial_idx_map.contains_key(fa_map.0){
+        if !five_artificial_idx_map.contains_key(fa_map.0) {
             five_artificial_idx_map.insert(fa_map.0.clone(), String::from("unknown"));
         }
     }
+
     let mut max_count = 0;
     let mut max_length = 0;
     for (length, count) in stat_artfical_length.iter() {
@@ -244,1263 +1227,602 @@ fn fastmap_five_art_idx(five_artificial_map: &BTreeMap<Vec<u8>, String>, five_in
         }
     }
     (max_length, five_artificial_idx_map)
-
 }
 
-fn fastmap_art_seed(artificial_map: &BTreeMap<Vec<u8>, String>, seed_len: usize) -> BTreeMap<String, Vec<(String,u8)>> {
-    let mut art_seed_map: BTreeMap<String, Vec<(String,u8)>> = BTreeMap::new();
-    for fa_map in artificial_map.iter() {
-        let art_seq = String::from_utf8(fa_map.0.clone()).unwrap();
-        let id = fa_map.1.clone();
-        for i in 0..art_seq.len()-seed_len {
-            let seed = &art_seq[i..i+seed_len];
-            if art_seed_map.contains_key(seed) {
-                art_seed_map.get_mut(seed).unwrap().push((id.clone(),i as u8));
-            } else {
-                art_seed_map.insert(seed.to_string(), vec![(id.clone(),i as u8)]);
-            }
+fn fastmap_art_seed(
+    artificial_map: &BTreeMap<Vec<u8>, String>,
+    seed_len: usize,
+    interner: &mut Interner,
+) -> BTreeMap<Vec<u8>, Vec<(NameId, u8)>> {
+    let mut art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>> = BTreeMap::new();
+    for (art_seq, id) in artificial_map.iter() {
+        if art_seq.len() <= seed_len {
+            continue;
+        }
+        let id = interner.intern(id);
+        for i in 0..art_seq.len() - seed_len {
+            let seed = &art_seq[i..i + seed_len];
+            art_seed_map
+                .entry(seed.to_vec())
+                .or_default()
+                .push((id, i as u8));
         }
     }
     art_seed_map
-
 }
 
-// Refactored: classify_reads now takes align_config and trim_config as arguments
-fn classify_reads_with_trim(
-    five_artificial_idx_map: &BTreeMap<Vec<u8>, String>,
-    three_artificial_map: &BTreeMap<Vec<u8>, String>,
-    five_index_map: &BTreeMap<Vec<u8>, String>,
-    three_index_map: &BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    three_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    three_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    five_art_length: usize,
-    index_map_bool: bool,
-    reads: &mut Vec<String>,
-    align_config: &AlignConfig,
-    trim_config: &TrimConfig
-) -> (Vec<(String, String)>,BTreeMap<Vec<u8>, String>) {
-    let mut cls = Vec::new();
-    let mut five_artificial_idx_map_ext: BTreeMap<Vec<u8>, String> = five_artificial_idx_map.clone();
-    // Implement the exact matching, regular expression matching, and Hamming distance calculation here
-    for i in 0..reads.len()/4 {  // 遍历每一个reads
-        let mut cls5 = String::from("");
-        let mut cls3 = String::from("");
-        let read_len = reads[i*4+1].len();
-        let mut left_trim_pos = 0;
-        let mut right_trim_pos = read_len;
-        let mut cls5_bool = false;
-
-        // Check if read is long enough for five_art_length processing
-        if read_len > five_art_length {
-            let trimed_seq_bytes = (&reads[i*4+1][0..five_art_length]).as_bytes();
-            if five_artificial_idx_map_ext.contains_key(trimed_seq_bytes) {
-                left_trim_pos = five_art_length;
-                cls5 = five_artificial_idx_map_ext[trimed_seq_bytes].to_owned();
-                cls5_bool = true;
-            }
-        }
-
-        let mut break_bool = false;
-        if !cls5_bool {
-            if read_len > align_config.seed_len {
-                //filter artificial seq from 5'-read
-
-                // let mut map_id5 = String::new();
-                let mut max_score5 = 0;
-                
-                if five_art_seed_map.len() > 0 {
-                    for j in 0..1+align_config.error_tolerance as usize {
-                        if j+align_config.seed_len < read_len{
-                            let seed = &reads[i*4+1][j..j+align_config.seed_len];
-                            if five_art_seed_map.contains_key(seed) {
-                                let vec_map = five_art_seed_map.get(seed); 
-                                for map in vec_map.unwrap() {
-                                    let map_id5 = map.0.clone(); 
-                                    if five_artificial_id_map.contains_key(&map_id5) {
-                                        let art_seq = String::from_utf8(five_artificial_id_map.get(&map_id5).unwrap().to_owned()).unwrap();
-                                        let pos = map.1 as usize;
-                                        let overlapping_len = art_seq.len() - pos + j;
-                                        if overlapping_len < read_len && overlapping_len >= align_config.seed_len {
-                                            if overlapping_len < read_len && overlapping_len >= align_config.seed_len {
-                                                let res: block_aligner::scan_block::AlignResult = block_align(&art_seq, &reads[i * 4 + 1][..overlapping_len], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score); 
-                                                if res.score > max_score5 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
-                                                    max_score5 = res.score;
-                                                    cls5 = map_id5.clone();
-                                                    cls5_bool = true;
-                                                    left_trim_pos = overlapping_len as usize;
-                                                    if max_score5 == overlapping_len as i32 {
-                                                        break_bool = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if break_bool {
-                                    break;
-                                }
-                            }
-                        }
-                        if break_bool {
-                            break;
-                        }
-                    }
-                }
-                if !cls5_bool && index_map_bool && max_score5 > 0  && five_index_map.len()>0{
-                    let map_artseq = &reads[i*4+1][..left_trim_pos];
-                    if map_artseq.len() >= align_config.seed_len {
-                        for idx_map in five_index_map {
-                            let idx_id = idx_map.1;
-                            let idx_seq = String::from_utf8(idx_map.0.clone()).unwrap();
-                            let match_pos = regrex_sarch(&map_artseq, &idx_seq);
-                            if match_pos.len() > 0 {
-                                cls5 = idx_id.to_owned();
-                                break;
-                            }
-                            let score = sparse_align(&map_artseq, &idx_seq, idx_seq.len());
-                            if score>=idx_seq.len() as i32 - align_config.error_tolerance as i32 {
-                                cls5 = idx_id.to_owned();
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        //filter artificial seq from 3'-read
-        let mut max_score3 = 0;
-        break_bool = false;
-        if three_artificial_map.len() > 0 && read_len > align_config.seed_len {
-            for j in 0..1+align_config.error_tolerance as usize {
-                if read_len > align_config.seed_len + j {
-                    let seed = &reads[i*4+1][read_len-align_config.seed_len-j..read_len-j];
-                    if three_art_seed_map.contains_key(seed) {
-                        let vec_map = three_art_seed_map.get(seed); 
-                        for map in vec_map.unwrap() {
-                            let map_id3 = map.0.clone(); 
-                            // Fix this check - we should look in three_artificial_id_map not three_art_seed_map
-                            if three_artificial_id_map.contains_key(&map_id3) {
-                                let art_seq = String::from_utf8(three_artificial_id_map.get(&map_id3).unwrap().to_owned()).unwrap();
-                                let pos = map.1 as usize;
-                                let overlapping_len = pos+align_config.seed_len+j;                                                              
-                                // Additional safety checks for indexing
-                                if overlapping_len >= align_config.seed_len && 
-                                   overlapping_len <= art_seq.len() &&
-                                   read_len > align_config.seed_len + j + pos && 
-                                   read_len - align_config.seed_len - j - pos < reads[i*4+1].len() {
-                                    // reference and query must both be `overlapping_len` long:
-                                    // `pos` is already counted inside overlapping_len, adding it again
-                                    // leaves a `pos`-base overhang that the global alignment pays gaps for
-                                    let res = block_align(&art_seq[0..overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
-                                    if res.score > max_score3 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
-                                        max_score3 = res.score;
-                                        right_trim_pos = read_len-align_config.seed_len-j-pos;
-                                        if max_score3 == overlapping_len as i32 {
-                                            break_bool = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if break_bool {
-                            break;
-                        }
-                    }
-                }
-                if break_bool {
-                    break;
-                }
-            }
-        }
-
-        if index_map_bool && max_score3 > 0 && three_index_map.len()>0{
-            let map_artseq = &reads[i*4+1][right_trim_pos..];
-            if map_artseq.len() >= align_config.seed_len {
-                for idx_map in three_index_map {
-                    let idx_id = idx_map.1;
-                    let idx_seq = String::from_utf8(idx_map.0.clone()).unwrap();
-                    let match_pos = regrex_sarch(&map_artseq, &idx_seq);
-                    if match_pos.len() > 0 {
-                        cls3 = idx_id.to_owned();
-                        break;
-                    }
-                    let score = sparse_align(&map_artseq, &idx_seq, idx_seq.len());
-                    if score>=idx_seq.len() as i32 - align_config.error_tolerance as i32 {
-                        cls3 = idx_id.to_owned();
-                        break;
-                    }
-                }
-            }
-        }
-            // if cls5 != "" || cls3 != "" {
-        if trim_config.trim_name {
-            if left_trim_pos > 0 && right_trim_pos < read_len {
-                reads[i*4+0] = format!("{} |trimed:0..{},{}..end", &reads[i*4+0].trim_end(), left_trim_pos, right_trim_pos);
-            } else if left_trim_pos > 0 {
-                reads[i*4+0] = format!("{} |trimed:0..{}", &reads[i*4+0].trim_end(), left_trim_pos);
-            } else if right_trim_pos < read_len {
-                reads[i*4+0] = format!("{} |trimed:{}..end", &reads[i*4+0].trim_end(), right_trim_pos);
-            }
-        }
-                
-        if cls5 != "" {
-            let left_trim_seq = (&reads[i * 4 + 1][0..five_art_length]).as_bytes();
-            if !five_artificial_idx_map.contains_key(left_trim_seq) {
-                five_artificial_idx_map_ext.insert(left_trim_seq.to_owned(), cls5.to_string());
-            }
-        }
-
-        //trim artificial seq
-        reads[i*4+1] = reads[i*4+1][left_trim_pos..right_trim_pos].to_string();
-        reads[i*4+3] = reads[i*4+3][left_trim_pos..right_trim_pos].to_string();
-
-        // 新增低质量和N修剪
-    // if trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some() {
-        let trimmer = LowQualityControlTrimmer;
-        let result = trimmer.trim_low_quality(
-            &reads[i*4+1],
-            &reads[i*4+3],
-            trim_config,
-        );
-        match result {
-            Some((trimmed_seq, trimmed_qual, ltrim, rtrim)) => {
-                reads[i*4+1] = trimmed_seq;
-                reads[i*4+3] = trimmed_qual;
-                if trim_config.trim_name {
-                    reads[i*4+0] = format!("{} |lowqual_trim:{}..{}", &reads[i*4+0].trim_end(), ltrim, reads[i*4+1].len() - rtrim);
-                }
-                cls.push((cls5.to_string(),cls3.to_string()));
-            }
-            None => {
-                cls.push(("lowquality".to_string(), "lowquality".to_string()));
-            }
-        }
-
-    }
-    (cls, five_artificial_idx_map_ext)
-}
-
-fn classify_reads_no_trim(
-    five_artificial_idx_map: &BTreeMap<Vec<u8>, String>,
-    three_artificial_map: &BTreeMap<Vec<u8>, String>,
-    five_index_map: &BTreeMap<Vec<u8>, String>,
-    three_index_map: &BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    three_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    three_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    five_art_length: usize,
-    index_map_bool: bool,
-    reads: &mut Vec<String>,
-    align_config: &AlignConfig,
-    trim_name: bool
-) -> (Vec<(String, String)>,BTreeMap<Vec<u8>, String>) {
-    let mut cls = Vec::new();
-    let mut five_artificial_idx_map_ext: BTreeMap<Vec<u8>, String> = five_artificial_idx_map.clone();
-    // Implement the exact matching, regular expression matching, and Hamming distance calculation here
-    for i in 0..reads.len()/4 {  // 遍历每一个reads
-        let mut cls5 = String::from("");
-        let mut cls3 = String::from("");
-        let read_len = reads[i*4+1].len();
-        let mut left_trim_pos = 0;
-        let mut right_trim_pos = read_len;
-        let mut cls5_bool = false;
-
-        // Check if read is long enough for five_art_length processing
-        if read_len > five_art_length {
-            let trimed_seq_bytes = (&reads[i*4+1][0..five_art_length]).as_bytes();
-            if five_artificial_idx_map_ext.contains_key(trimed_seq_bytes) {
-                left_trim_pos = five_art_length;
-                cls5 = five_artificial_idx_map_ext[trimed_seq_bytes].to_owned();
-                cls5_bool = true;
-            }
-        }
-
-        let mut break_bool = false;
-        if !cls5_bool {
-            if read_len > align_config.seed_len {
-                //filter artificial seq from 5'-read
-
-                // let mut map_id5 = String::new();
-                let mut max_score5 = 0;
-                
-                if five_art_seed_map.len() > 0 {
-                    for j in 0..1+align_config.error_tolerance as usize {
-                        if j+align_config.seed_len < read_len{
-                            let seed = &reads[i*4+1][j..j+align_config.seed_len];
-                            if five_art_seed_map.contains_key(seed) {
-                                let vec_map = five_art_seed_map.get(seed); 
-                                for map in vec_map.unwrap() {
-                                    let map_id5 = map.0.clone(); 
-                                    if five_artificial_id_map.contains_key(&map_id5) {
-                                        let art_seq = String::from_utf8(five_artificial_id_map.get(&map_id5).unwrap().to_owned()).unwrap();
-                                        let pos = map.1 as usize;
-                                        let overlapping_len = art_seq.len() - pos + j;
-                                        if overlapping_len < read_len && overlapping_len >= align_config.seed_len {
-                                            if overlapping_len < read_len && overlapping_len >= align_config.seed_len {
-                                                let res: block_aligner::scan_block::AlignResult = block_align(&art_seq, &reads[i * 4 + 1][..overlapping_len], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score); 
-                                                if res.score > max_score5 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
-                                                    max_score5 = res.score;
-                                                    cls5 = map_id5.clone();
-                                                    cls5_bool = true;
-                                                    left_trim_pos = overlapping_len as usize;
-                                                    if max_score5 == overlapping_len as i32 {
-                                                        break_bool = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if break_bool {
-                                    break;
-                                }
-                            }
-                        }
-                        if break_bool {
-                            break;
-                        }
-                    }
-                }
-                if !cls5_bool && index_map_bool && max_score5 > 0  && five_index_map.len()>0{
-                    let map_artseq = &reads[i*4+1][..left_trim_pos];
-                    if map_artseq.len() >= align_config.seed_len {
-                        for idx_map in five_index_map {
-                            let idx_id = idx_map.1;
-                            let idx_seq = String::from_utf8(idx_map.0.clone()).unwrap();
-                            let match_pos = regrex_sarch(&map_artseq, &idx_seq);
-                            if match_pos.len() > 0 {
-                                cls5 = idx_id.to_owned();
-                                break;
-                            }
-                            let score = sparse_align(&map_artseq, &idx_seq, idx_seq.len());
-                            if score>=idx_seq.len() as i32 - align_config.error_tolerance as i32 {
-                                cls5 = idx_id.to_owned();
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        //filter artificial seq from 3'-read
-        let mut max_score3 = 0;
-        break_bool = false;
-        if three_artificial_map.len() > 0 && read_len > align_config.seed_len {
-            for j in 0..1+align_config.error_tolerance as usize {
-                if read_len > align_config.seed_len + j {
-                    let seed = &reads[i*4+1][read_len-align_config.seed_len-j..read_len-j];
-                    if three_art_seed_map.contains_key(seed) {
-                        let vec_map = three_art_seed_map.get(seed); 
-                        for map in vec_map.unwrap() {
-                            let map_id3 = map.0.clone(); 
-                            // Fix this check - we should look in three_artificial_id_map not three_art_seed_map
-                            if three_artificial_id_map.contains_key(&map_id3) {
-                                let art_seq = String::from_utf8(three_artificial_id_map.get(&map_id3).unwrap().to_owned()).unwrap();
-                                let pos = map.1 as usize;
-                                let overlapping_len = pos+align_config.seed_len+j;                                                              
-                                // Additional safety checks for indexing
-                                if overlapping_len >= align_config.seed_len && 
-                                   overlapping_len <= art_seq.len() &&
-                                   read_len > align_config.seed_len + j + pos && 
-                                   read_len - align_config.seed_len - j - pos < reads[i*4+1].len() {
-                                    // reference and query must both be `overlapping_len` long:
-                                    // `pos` is already counted inside overlapping_len, adding it again
-                                    // leaves a `pos`-base overhang that the global alignment pays gaps for
-                                    let res = block_align(&art_seq[0..overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
-                                    if res.score > max_score3 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
-                                        max_score3 = res.score;
-                                        right_trim_pos = read_len-align_config.seed_len-j-pos;
-                                        if max_score3 == overlapping_len as i32 {
-                                            break_bool = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if break_bool {
-                            break;
-                        }
-                    }
-                }
-                if break_bool {
-                    break;
-                }
-            }
-        }
-
-        if index_map_bool && max_score3 > 0 && three_index_map.len()>0{
-            let map_artseq = &reads[i*4+1][right_trim_pos..];
-            if map_artseq.len() >= align_config.seed_len {
-                for idx_map in three_index_map {
-                    let idx_id = idx_map.1;
-                    let idx_seq = String::from_utf8(idx_map.0.clone()).unwrap();
-                    let match_pos = regrex_sarch(&map_artseq, &idx_seq);
-                    if match_pos.len() > 0 {
-                        cls3 = idx_id.to_owned();
-                        break;
-                    }
-                    let score = sparse_align(&map_artseq, &idx_seq, idx_seq.len());
-                    if score>=idx_seq.len() as i32 - align_config.error_tolerance as i32 {
-                        cls3 = idx_id.to_owned();
-                        break;
-                    }
-                }
-            }
-        }
-            // if cls5 != "" || cls3 != "" {
-        if trim_name {
-            if left_trim_pos > 0 && right_trim_pos < read_len {
-                reads[i*4+0] = format!("{} |trimed:0..{},{}..end", &reads[i*4+0].trim_end(), left_trim_pos, right_trim_pos);
-            } else if left_trim_pos > 0 {
-                reads[i*4+0] = format!("{} |trimed:0..{}", &reads[i*4+0].trim_end(), left_trim_pos);
-            } else if right_trim_pos < read_len {
-                reads[i*4+0] = format!("{} |trimed:{}..end", &reads[i*4+0].trim_end(), right_trim_pos);
-            }
-        }
-                
-        if cls5 != "" {
-            let left_trim_seq = (&reads[i * 4 + 1][0..five_art_length]).as_bytes();
-            if !five_artificial_idx_map.contains_key(left_trim_seq) {
-                five_artificial_idx_map_ext.insert(left_trim_seq.to_owned(), cls5.to_string());
-            }
-        }
-
-        //trim artificial seq
-        reads[i*4+1] = reads[i*4+1][left_trim_pos..right_trim_pos].to_string();
-        reads[i*4+3] = reads[i*4+3][left_trim_pos..right_trim_pos].to_string();
-
-        cls.push((cls5.to_string(),cls3.to_string()));
-    }
-    (cls, five_artificial_idx_map_ext)
-}
-
-// 单端处理函数 - 专门处理单端FASTQ数据
-fn process_reads_se(
-    five_artificial_idx_map: &BTreeMap<Vec<u8>, String>,
-    three_artificial_map: &BTreeMap<Vec<u8>, String>,
-    five_index_map: &BTreeMap<Vec<u8>, String>,
-    three_idx_map: &BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    three_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    three_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    five_art_length: usize,
-    prefix1: &str,
-    mut reads1: Vec<String>,
-    io_tx: Sender<Vec<PEreads>>,
-    input_config: &InputConfig,
-    align_config: &AlignConfig,
-    trim_config: &TrimConfig
-) {
-    let start = Instant::now();
-    let idx_loc = input_config.idx_loc;
-    let (cls1, _) = if trim_config.trim_bool {
-        classify_reads_with_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
-        five_art_length, idx_loc & 0b1 == 0b1, &mut reads1, align_config, trim_config)
-    } else {
-        classify_reads_no_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
-        five_art_length, idx_loc & 0b1 == 0b1, &mut reads1, align_config, trim_config.trim_name)
-    };
-    
-    // 预分配结果向量以减少重新分配
-    let mut results = Vec::with_capacity(cls1.len());
-    
-    // 单端处理逻辑 - 简化版，无需检查read2是否存在
-    for i in 0..cls1.len() {
-        let mut cls = "";
-
-        // 只需检查read1的分类结果
-        if idx_loc & 0b1 == 0b1 && !cls1[i].0.is_empty() {
-            cls = &cls1[i].0;
-        } else if idx_loc & 0b1 == 0b1 && !cls1[i].1.is_empty() {
-            cls = &cls1[i].1;
-        }
-        
-        // 根据分类结果创建输出文件名
-        let suffix = if cls.is_empty() { "unclassified".to_string() } else { format!("{}", cls) };
-        let fq1_name = format!("{}_{}.fastq", prefix1, suffix);
-        
-        // 仅当索引i*4+3在reads1范围内时才继续
-        if i*4+3 < reads1.len() {
-            let fq1_data = reads1[i*4..i*4+4].to_vec();
-            results.push(PEreads{
-                read1_name: fq1_name,
-                read1_vec: fq1_data,
-                read2_name: String::new(),
-                read2_vec: Vec::new()
-            });
-        }
-    }
-    
-    // 批量发送结果以减少channel开销
-    if !results.is_empty() {
-        io_tx.send(results).expect("Failed to send data through channel");
-    }
-
-    let duration = start.elapsed();
-    debug!("Time elapsed in process_reads_se() is: {:?}", duration);
-}
-
-// 双端处理函数 - 专门处理双端FASTQ数据
-fn process_reads_pe(
-    five_artificial_idx_map: &BTreeMap<Vec<u8>, String>,
-    three_artificial_map: &BTreeMap<Vec<u8>, String>,
-    five_index_map: &BTreeMap<Vec<u8>, String>,
-    three_idx_map: &BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    three_artificial_id_map: &BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    three_art_seed_map: &BTreeMap<String, Vec<(String,u8)>>,
-    five_art_length: usize,
-    prefix1: &str,
-    prefix2: &str,
-    pair: (Vec<String>, Vec<String>),
-    io_tx: Sender<Vec<PEreads>>,
-    input_config: &InputConfig,
-    align_config: &AlignConfig,
-    trim_config: &TrimConfig
-) {
-    let start = Instant::now();
-    let idx_loc = input_config.idx_loc;
-    let merge_pe_bool = input_config.merge_pe;
-    // ...existing code...
-    let (mut reads1, mut reads2) = pair;
-    if merge_pe_bool {
-        let merged_result = merge_pe((reads1.clone(), reads2.clone()), align_config.seed_len,
-                              align_config.error_tolerance, align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
-        reads1 = merged_result.0;
-        reads2 = merged_result.1;
-    }
-    
-    // 预估结果容量，避免动态扩容
-    let reads_count = reads1.len() / 4;
-    let mut results = Vec::with_capacity(reads_count);
-
-    // 处理reads1和reads2
-    let (cls1, _) = if trim_config.trim_bool {
-        classify_reads_with_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
-        five_art_length, idx_loc & 0b1 == 0b1, &mut reads1, align_config, trim_config)
-    } else {
-        classify_reads_no_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
-        five_art_length, idx_loc & 0b1 == 0b1, &mut reads1, align_config, trim_config.trim_name)
-    };
-    
-    let (cls2, _) = if trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some() {
-        classify_reads_with_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map, 
-        five_art_length, idx_loc & 0b10 == 0b10, &mut reads2, align_config, trim_config)
-    } else {
-        classify_reads_no_trim(
-        five_artificial_idx_map, three_artificial_map,
-        five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
-        five_art_length, idx_loc & 0b10 == 0b10, &mut reads2, align_config, trim_config.trim_name)
-    };
-
-    // 处理分类结果并收集输出
-    for i in 0..cls1.len() {
-        let cls = get_classification(&cls1[i], &cls2[i], idx_loc, reads2[i*4+1].is_empty());
-        
-        if reads2[i*4+1].is_empty() {
-            // 处理合并后的reads
-            let suffix = if cls.is_empty() { "unclassified".to_string() } else { format!("{}_merged", cls) };
-            let fq1_name = format!("{}_{}.fastq", prefix1, suffix);
-            
-            // 避免不必要的克隆，使用切片引用
-            let fq1_data = reads1[i*4..i*4+4].to_vec();
-            
-            results.push(PEreads{
-                read1_name: fq1_name,
-                read1_vec: fq1_data,
-                read2_name: String::new(),
-                read2_vec: Vec::new()
-            });
-        } else {
-            // 处理标准双端reads
-            let suffix = if cls.is_empty() { "unclassified" } else { cls };
-            let fq1_name = format!("{}_{}.fastq", prefix1, suffix);
-            let fq2_name = format!("{}_{}.fastq", prefix2, suffix);
-            
-            // 直接使用切片
-            let fq1_data = reads1[i*4..i*4+4].to_vec();
-            let fq2_data = reads2[i*4..i*4+4].to_vec();
-            
-            results.push(PEreads{
-                read1_name: fq1_name,
-                read1_vec: fq1_data,
-                read2_name: fq2_name,
-                read2_vec: fq2_data
-            });
-        }
-    }
-    
-    // 批量发送结果
-    if !results.is_empty() {
-        io_tx.send(results).expect("Failed to send data through channel");
-    }
-
-    let duration = start.elapsed();
-    debug!("Time elapsed in process_reads_pe() is: {:?}", duration);
-}
-
-// 辅助函数，获取分类结果
-#[inline]
-fn get_classification<'a>(cls1: &'a (String, String), cls2: &'a (String, String), idx_loc: u8, is_merged: bool) -> &'a str {
-    if is_merged {
-        if idx_loc & 0b1 == 0b1 && !cls1.0.is_empty() {
-            &cls1.0
-        } else if idx_loc & 0b1 == 0b1 && !cls1.1.is_empty() {
-            &cls1.1
-        } else {
-            ""
-        }
-    } else {
-        if !cls1.0.is_empty() && !cls2.0.is_empty() && (idx_loc & 0b01 == 0b01 || idx_loc & 0b10 == 0b10) {
-            if idx_loc & 0b01 == 0b01 {
-                &cls1.0
-            } else if idx_loc & 0b10 == 0b10 {
-                &cls2.0
-            } else {
-                ""
-            }
-        } else if !cls1.0.is_empty() && cls2.0.is_empty() && idx_loc & 0b01 == 0b01 {
-            &cls1.0
-        } else if cls1.0.is_empty() && !cls2.0.is_empty() && idx_loc & 0b10 == 0b10 {
-            &cls2.0
-        } else {
-            ""
-        }
-    }
-}
-
-fn cache_channel(io_rx: std::sync::mpsc::Receiver<Vec<PEreads>>, tx: std::sync::mpsc::Sender<BTreeMap<String, Vec<String>>>, batch_size: usize) {
-    // 预估常见文件名，为它们预分配空间
-    let mut file_buffers: HashMap<String, Vec<String>> = HashMap::with_capacity(64);
-    let mut buffer_sizes: HashMap<String, usize> = HashMap::with_capacity(64);
-    
-    // 跟踪最常用的文件以优化缓存
-    let mut file_usage_counter: HashMap<String, usize> = HashMap::with_capacity(64);
-    
-    // 使用预分配的缓冲区
-    for pereads in io_rx.iter() {
-        // If we receive an empty Vec, treat it as a termination signal
-        if pereads.is_empty() {
-            break;
-        }
-        for peread in pereads {
-            // 处理PE1数据
-            if !peread.read1_vec.is_empty() {
-                let file_name = &peread.read1_name;
-                
-                // 更新使用计数
-                *file_usage_counter.entry(file_name.clone()).or_insert(0) += 1;
-                
-                // 获取或创建缓冲区
-                if !file_buffers.contains_key(file_name) {
-                    // 为常用文件预分配更大的缓冲区
-                    let initial_capacity = if file_usage_counter.get(file_name).unwrap_or(&0) > &5 {
-                        batch_size * 8
-                    } else {
-                        batch_size * 4
-                    };
-                    file_buffers.insert(file_name.clone(), Vec::with_capacity(initial_capacity));
-                    buffer_sizes.insert(file_name.clone(), 0);
-                }
-                
-                // 追加数据到缓冲区
-                let buffer = file_buffers.get_mut(file_name).unwrap();
-                buffer.extend(peread.read1_vec.iter().cloned());
-                *buffer_sizes.get_mut(file_name).unwrap() += peread.read1_vec.len() / 4;
-                
-                // 当缓冲区足够大时发送数据
-                if buffer_sizes.get(file_name).unwrap_or(&0) >= &batch_size {
-                    let mut temp_map = BTreeMap::new();
-                    temp_map.insert(file_name.clone(), std::mem::replace(buffer, Vec::with_capacity(batch_size * 4)));
-                    tx.send(temp_map).unwrap();
-                    buffer_sizes.insert(file_name.clone(), 0);
-                }
-            }
-            
-            // 处理PE2数据 (类似逻辑)
-            if !peread.read2_name.is_empty() && !peread.read2_vec.is_empty() {
-                let file_name = &peread.read2_name;
-                
-                // 更新使用计数
-                *file_usage_counter.entry(file_name.clone()).or_insert(0) += 1;
-                
-                // 获取或创建缓冲区
-                if !file_buffers.contains_key(file_name) {
-                    // 为常用文件预分配更大的缓冲区
-                    let initial_capacity = if file_usage_counter.get(file_name).unwrap_or(&0) > &5 {
-                        batch_size * 8
-                    } else {
-                        batch_size * 4
-                    };
-                    file_buffers.insert(file_name.clone(), Vec::with_capacity(initial_capacity));
-                    buffer_sizes.insert(file_name.clone(), 0);
-                }
-                
-                // 追加数据到缓冲区
-                let buffer = file_buffers.get_mut(file_name).unwrap();
-                buffer.extend(peread.read2_vec.iter().cloned());
-                *buffer_sizes.get_mut(file_name).unwrap() += peread.read2_vec.len() / 4;
-                
-                // 当缓冲区足够大时发送数据
-                if buffer_sizes.get(file_name).unwrap_or(&0) >= &batch_size {
-                    let mut temp_map = BTreeMap::new();
-                    temp_map.insert(file_name.clone(), std::mem::replace(buffer, Vec::with_capacity(batch_size * 4)));
-                    tx.send(temp_map).unwrap();
-                    buffer_sizes.insert(file_name.clone(), 0);
-                }
-            }
-        }
-    }
-    
-    // 发送剩余的批处理数据
-    for (file_name, buffer) in file_buffers.drain() {
-        if !buffer.is_empty() {
-            let mut temp_map = BTreeMap::new();
-            temp_map.insert(file_name, buffer);
-            let _ = tx.send(temp_map);
-        }
-    }
-
-    // Send termination signal to async IO
-    let _ = tx.send(BTreeMap::new());
-}
-
-// Aync IO线程
-async fn process_io(rx: std::sync::mpsc::Receiver<BTreeMap<String, Vec<String>>>) {
-    // 文件缓存，避免重复打开/关闭文件
-    let mut file_handles: HashMap<String, tokio::fs::File> = HashMap::with_capacity(64);
-    
-    // 使用缓冲池减少内存分配
-    let mut buffer_pool: Vec<Vec<u8>> = Vec::with_capacity(8);
-    for _ in 0..8 {
-        buffer_pool.push(Vec::with_capacity(131_072)); // 预分配128KB的缓冲区
-    }
-    
-    loop {
-        match rx.recv() {
-            Ok(reads_batch) => {
-                // If we receive an empty BTreeMap, treat it as a termination signal
-                if reads_batch.is_empty() {
-                    break;
-                }
-                for (fq_name, fq_data) in reads_batch.iter() {
-                    // 获取或创建文件句柄
-                    let file = if let Some(f) = file_handles.get_mut(fq_name) {
-                        f
-                    } else {
-                        let new_file = match tokio::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(fq_name)
-                            .await {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    error!("Failed to open file {}: {}", fq_name, e);
-                                    continue;
-                                }
-                            };
-                        file_handles.insert(fq_name.clone(), new_file);
-                        file_handles.get_mut(fq_name).unwrap()
-                    };
-                    
-                    // 从池中获取缓冲区
-                    let mut buffer = if let Some(buf) = buffer_pool.pop() {
-                        buf
-                    } else {
-                        Vec::with_capacity(131_072)
-                    };
-                    buffer.clear();
-                    
-                    // 将数据写入缓冲区
-                    for line in fq_data {
-                        buffer.extend_from_slice(line.as_bytes());
-                        buffer.push(b'\n');
-                    }
-                    
-                    // 写入文件并处理错误
-                    if let Err(e) = file.write_all(&buffer).await {
-                        error!("Failed to write to file {}: {}", fq_name, e);
-                    }
-                    
-                    // 归还缓冲区到池中
-                    buffer_pool.push(buffer);
-                }
-            }
-            Err(_) => break, // 接收通道已关闭
-        }
-    }
-    
-    // 关闭所有文件句柄
-    for (name, mut file) in file_handles.drain() {
-        if let Err(e) = file.flush().await {
-            error!("Error flushing file {}: {}", name, e);
-        }
-    }
-}
-
-fn proceed_artidx_map(five_art_fa: &str, three_art_fa: &str,five_idx_fa: &str, three_idx_fa: &str, seed_len: usize) -> 
-                                        Result<(usize, BTreeMap<Vec<u8>, String>, BTreeMap<Vec<u8>, String>, 
-                                        BTreeMap<Vec<u8>, String>, BTreeMap<Vec<u8>, String>, 
-                                        BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>,
-                                        BTreeMap<String, Vec<(String,u8)>>,  BTreeMap<String, Vec<(String,u8)>>), std::io::Error>{
+fn proceed_artidx_map(
+    five_art_fa: &str,
+    three_art_fa: &str,
+    five_idx_fa: &str,
+    three_idx_fa: &str,
+    seed_len: usize,
+    error_tolerance: usize,
+    ambiguity: AmbiguityPolicy,
+    interner: &mut Interner,
+) -> Result<Refs, std::io::Error> {
     debug!("run proceed_artidx_map");
     let start = Instant::now();
-    let five_artificial_map = readfa_to_btreemap(&five_art_fa);
-    let three_artificial_map = readfa_to_btreemap(&three_art_fa);
-    let five_artificial_id_map = readfa_to_id_btreemap(&five_art_fa);
-    let three_artificial_id_map = readfa_to_id_btreemap(&three_art_fa);
-    let five_index_map = readfa_to_btreemap(&five_idx_fa);
-    let three_index_map = readfa_to_btreemap(&three_idx_fa);
+    let five_artificial_map = readfa_to_btreemap(five_art_fa);
+    let three_artificial_map = readfa_to_btreemap(three_art_fa);
+    let five_artificial_id_map = readfa_to_id_btreemap(five_art_fa);
+    let three_artificial_id_map = readfa_to_id_btreemap(three_art_fa);
+    let five_index_raw = readfa_to_btreemap(five_idx_fa);
+    let three_index_raw = readfa_to_btreemap(three_idx_fa);
 
+    let (five_art_length, five_artificial_idx_str) =
+        fastmap_five_art_idx(&five_artificial_map, &five_index_raw);
 
+    // The 5' seed map has to be keyed by adapter ids, because the candidate loop
+    // resolves each hit back to its adapter sequence. It used to be built from
+    // `five_artificial_idx_str`, whose values are *index* ids from the index
+    // FASTA, so the subsequent lookup into the adapter-id map never matched and
+    // the whole error-tolerant branch was unreachable.
+    let five_art_seed_map = fastmap_art_seed(&five_artificial_map, seed_len, interner);
+    let three_art_seed_map = fastmap_art_seed(&three_artificial_map, seed_len, interner);
 
-    let (five_art_length, five_artificial_idx_map) = fastmap_five_art_idx(&five_artificial_map, &five_index_map);
+    let five_artificial_idx_map: BTreeMap<Vec<u8>, NameId> = five_artificial_idx_str
+        .iter()
+        .map(|(k, v)| (k.clone(), interner.intern(v)))
+        .collect();
 
-    let five_art_seed_map = fastmap_art_seed(&five_artificial_idx_map,seed_len);
-    let three_art_seed_map = fastmap_art_seed(&three_artificial_map,seed_len);
+    let five_index_map: Vec<(Vec<u8>, NameId, SeqMatcher)> = five_index_raw
+        .iter()
+        .map(|(seq, id)| (seq.clone(), interner.intern(id), SeqMatcher::new(seq)))
+        .collect();
+    let three_index_map: Vec<(Vec<u8>, NameId, SeqMatcher)> = three_index_raw
+        .iter()
+        .map(|(seq, id)| (seq.clone(), interner.intern(id), SeqMatcher::new(seq)))
+        .collect();
 
-    info!("valid five_artificial_idx_map number: {}",five_artificial_idx_map.len());
-    info!("valid five_index_map number: {}",five_artificial_idx_map.len());
-    info!("valid three_artificial_map number: {}",three_artificial_map.len());
-    info!("valid three_index_map number: {}",five_artificial_idx_map.len());
-    let duration = start.elapsed();
-    info!("Time elapsed in proceed_artidx_map() is: {:?}", duration);
-    Ok((five_art_length, five_artificial_idx_map, five_index_map, three_artificial_map, three_index_map, 
-        five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map))
+    // Adapter id -> the classification that adapter carries. The 5' FASTA maps
+    // adapter sequence -> adapter id, and `fastmap_five_art_idx` maps adapter
+    // sequence -> index id, so the two join through the sequence.
+    let unknown_id = interner.intern("unknown");
+    let ambiguous_id = interner.intern("ambiguous");
+    let n = interner.len();
+    let mut five_adapter_cls: Vec<NameId> = vec![NAME_NONE; n];
+    let mut indexable: Vec<(Vec<u8>, NameId)> = Vec::new();
+    for (seq, adapter_id) in five_artificial_map.iter() {
+        let Some(aid) = interner.get(adapter_id) else {
+            continue;
+        };
+        let cls = five_artificial_idx_str
+            .get(seq)
+            .and_then(|s| interner.get(s))
+            .unwrap_or(unknown_id);
+        five_adapter_cls[aid as usize] = cls;
+        if seq.len() == five_art_length {
+            indexable.push((seq.clone(), aid));
+        }
+    }
+
+    // Roughly 8M variants keeps the table in the tens of megabytes; past that
+    // the alignment fallback is the better trade, which is also why cutadapt
+    // caps its own index at three errors.
+    const VARIANT_BUDGET: u64 = 8_000_000;
+    let five_variant_index = VariantIndex::build(
+        &indexable,
+        &five_adapter_cls,
+        five_art_length,
+        error_tolerance,
+        VARIANT_BUDGET,
+    );
+
+    // Same adapters, same order, packed for the brute-force kernel.
+    let mut five_packed: Vec<u32> = Vec::with_capacity(indexable.len());
+    let mut five_packed_ids: Vec<NameId> = Vec::with_capacity(indexable.len());
+    for (seq, aid) in &indexable {
+        if let Some(k) = matcher::pack2bit(seq) {
+            five_packed.push(k as u32);
+            five_packed_ids.push(*aid);
+        }
+    }
+    match five_variant_index.as_ref() {
+        Some(ix) => {
+            info!(
+                "Building index of {} anchored 5' adapters ({} bp, <= {} errors): {} variants",
+                indexable.len(),
+                ix.len,
+                ix.max_err,
+                ix.entries()
+            );
+            // Correcting `e` errors unambiguously needs the adapters to be at least
+            // `2e + 1` apart. Where they are not, some read prefixes sit equally close
+            // to adapters from different libraries and the assignment is a coin toss.
+            if ix.ambiguous_entries() > 0 {
+                warn!(
+                    "{} of {} indexed variants ({:.2}%) are equally close to adapters \
+                     carrying different index labels, so this adapter set cannot correct \
+                     {} error(s) unambiguously; reads landing on them are resolved by \
+                     tie-break. See --ambiguous.",
+                    ix.ambiguous_entries(),
+                    ix.entries(),
+                    100.0 * ix.ambiguous_entries() as f64 / ix.entries().max(1) as f64,
+                    error_tolerance
+                );
+            }
+        }
+        None => info!(
+            "No 5' adapter index built ({} anchored adapters, {} bp, {} errors): \
+             falling back to alignment",
+            indexable.len(),
+            five_art_length,
+            error_tolerance
+        ),
+    }
+
+    // Resolve adapter id -> adapter sequence once, indexed by interned id.
+    let mut five_seq_by_id: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut three_seq_by_id: Vec<Option<Vec<u8>>> = vec![None; n];
+    for (id, seq) in five_artificial_id_map.iter() {
+        if let Some(nid) = interner.get(id) {
+            five_seq_by_id[nid as usize] = Some(seq.clone());
+        }
+    }
+    for (id, seq) in three_artificial_id_map.iter() {
+        if let Some(nid) = interner.get(id) {
+            three_seq_by_id[nid as usize] = Some(seq.clone());
+        }
+    }
+
+    info!("valid five_artificial_idx_map number: {}", five_artificial_idx_map.len());
+    info!("valid five_index_map number: {}", five_index_map.len());
+    info!("valid three_artificial_map number: {}", three_artificial_map.len());
+    info!("valid three_index_map number: {}", three_index_map.len());
+    info!("Time elapsed in proceed_artidx_map() is: {:?}", start.elapsed());
+
+    Ok(Refs {
+        five_artificial_idx_map,
+        five_variant_index,
+        five_adapter_cls,
+        five_packed,
+        five_packed_ids,
+        five_index_map,
+        three_index_map,
+        three_artificial_len: three_artificial_map.len(),
+        five_art_seed_map,
+        three_art_seed_map,
+        five_seq_by_id,
+        three_seq_by_id,
+        five_art_length,
+        unknown_id,
+        ambiguous_id,
+        ambiguity,
+    })
 }
 
-fn pretrain(pretrain_reads_number: usize, five_art_length: usize, five_artificial_idx_map: BTreeMap<Vec<u8>, String>,
-    five_index_map: BTreeMap<Vec<u8>, String>, 
-    three_artificial_map: BTreeMap<Vec<u8>, String>, three_index_map: BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: BTreeMap<String, Vec<u8>>, three_artificial_id_map: BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: BTreeMap<String, Vec<(String,u8)>>, three_art_seed_map: BTreeMap<String, Vec<(String,u8)>>,
-    input_config: &InputConfig, align_config: &AlignConfig, trim_config: &TrimConfig) -> Result<BTreeMap<Vec<u8>, String>, std::io::Error> {
-    if pretrain_reads_number==0 {
-        return Ok(five_artificial_idx_map)
+fn pretrain(
+    pretrain_reads_number: usize,
+    refs: &Refs,
+    input_config: &InputConfig,
+    align_config: &AlignConfig,
+    trim_config: &TrimConfig,
+    lowquality_id: NameId,
+) -> HashMap<Vec<u8>, (NameId, u32)> {
+    let mut learned: HashMap<Vec<u8>, (NameId, u32)> = HashMap::new();
+    if pretrain_reads_number == 0 {
+        return learned;
     }
     debug!("run pretrain");
     let start = Instant::now();
+    let mut cls = Vec::new();
 
-    let mut pe1_reads: Vec<String> = read_fastq(&input_config.pe1_fastq, pretrain_reads_number);
-    let (_, five_artificial_idx_map_ext1) = classify_reads_no_trim(
-        &five_artificial_idx_map, &three_artificial_map,
-        &five_index_map, &three_index_map, &five_artificial_id_map, &three_artificial_id_map, 
-        &five_art_seed_map, &three_art_seed_map, five_art_length, input_config.idx_loc & 0b1 == 0b1, &mut pe1_reads, align_config, trim_config.trim_name);
-        
-    let mut five_artificial_idx_map_ext2 = BTreeMap::new();
-    
-    // Only process PE2 if it exists
+    let mut blk = read_fastq(&input_config.pe1_fastq, pretrain_reads_number);
+    classify_block(
+        refs,
+        input_config.idx_loc & 0b1 == 0b1,
+        &mut blk,
+        align_config,
+        trim_config,
+        false,
+        &mut cls,
+        &mut learned,
+        lowquality_id,
+        &mut 0,
+        None,
+    );
+
     if !input_config.pe2_fastq.is_empty() && Path::new(&input_config.pe2_fastq).exists() {
-        let mut pe2_reads: Vec<String> = read_fastq(&input_config.pe2_fastq, pretrain_reads_number);
-        let (_, map_ext2) = classify_reads_no_trim(
-            &five_artificial_idx_map, &three_artificial_map,
-            &five_index_map, &three_index_map, &five_artificial_id_map, &three_artificial_id_map, 
-            &five_art_seed_map, &three_art_seed_map, five_art_length, input_config.idx_loc & 0b10 == 0b10, &mut pe2_reads, align_config, trim_config.trim_name);
-        five_artificial_idx_map_ext2 = map_ext2;
+        let mut blk2 = read_fastq(&input_config.pe2_fastq, pretrain_reads_number);
+        classify_block(
+            refs,
+            input_config.idx_loc & 0b10 == 0b10,
+            &mut blk2,
+            align_config,
+            trim_config,
+            false,
+            &mut cls,
+            &mut learned,
+            lowquality_id,
+            &mut 0,
+            None,
+        );
     }
 
-    // Combine maps
-    let mut five_artificial_idx_map_ext: BTreeMap<Vec<u8>, String> = BTreeMap::new();
-    for (k, v) in five_artificial_idx_map.iter() {
-        five_artificial_idx_map_ext.insert(k.clone(), v.clone());
-    }
-    for (k, v) in five_artificial_idx_map_ext1.iter() {
-        five_artificial_idx_map_ext.insert(k.clone(), v.clone());
-    }
-    for (k, v) in five_artificial_idx_map_ext2.iter() {
-        five_artificial_idx_map_ext.insert(k.clone(), v.clone());
-    }
-
-    info!("pretrain art-idx-map number: {}", five_artificial_idx_map_ext.len());
-
-    let duration = start.elapsed();
-    info!("Time elapsed in pretrain() is: {:?}", duration);
-    Ok(five_artificial_idx_map_ext)
-} 
-        
+    info!(
+        "pretrain art-idx-map number: {}",
+        refs.five_artificial_idx_map.len() + learned.len()
+    );
+    info!("Time elapsed in pretrain() is: {:?}", start.elapsed());
+    learned
+}
 
 fn seg_pe(
-    five_art_length: usize,
-    five_artificial_idx_map: BTreeMap<Vec<u8>, String>,
-    five_index_map: BTreeMap<Vec<u8>, String>,
-    three_artificial_map: BTreeMap<Vec<u8>, String>,
-    three_index_map: BTreeMap<Vec<u8>, String>,
-    five_artificial_id_map: BTreeMap<String, Vec<u8>>,
-    three_artificial_id_map: BTreeMap<String, Vec<u8>>,
-    five_art_seed_map: BTreeMap<String, Vec<(String,u8)>>,
-    three_art_seed_map: BTreeMap<String, Vec<(String,u8)>>,
+    refs: Refs,
+    interner: &Interner,
+    learned: HashMap<Vec<u8>, (NameId, u32)>,
     input_config: &InputConfig,
     align_config: &AlignConfig,
-    trim_config: &TrimConfig
+    trim_config: &TrimConfig,
+    lowquality_id: NameId,
+    dev: &Device,
 ) -> std::io::Result<()> {
-    // Extract configs from input_config
-    let num_threads = input_config.num_threads;
+    let num_threads = input_config.num_threads.max(1);
     let batch = input_config.batch;
     let outdir = &input_config.outdir;
-    // let merge_pe_bool = input_config.merge_pe;
 
     debug!("run seg_pe");
     let start = Instant::now();
-    let mut thread_error: Option<std::io::Error> = None;
 
     let out_path = Path::new(outdir);
     if !out_path.exists() {
-        match create_dir(&out_path) {
+        match create_dir(out_path) {
             Ok(_) => info!("Directory created {}", out_path.display()),
             Err(e) => error!("Error creating directory: {}", e),
         }
     }
 
-    // 设定每个单元包含的reads数量
     let reads_per_unit = batch as usize;
-
-    // 检查PE2文件是否存在
     let pe2_exists = !input_config.pe2_fastq.is_empty() && Path::new(&input_config.pe2_fastq).exists();
-    
-    // 打开FASTQ文件
-    let file1 = File::open(&input_config.pe1_fastq)?;
-    
-    // 获取file1 prefix_name
+
+    let mem = MemBudget::plan(
+        input_config.max_mem,
+        num_threads,
+        reads_per_unit,
+        pe2_exists,
+    );
+    if mem.block_records != reads_per_unit {
+        warn!(
+            "--batch {} would exceed the {} MiB memory ceiling; using {} records per block",
+            reads_per_unit,
+            mem.total >> 20,
+            mem.block_records
+        );
+    }
+    // The budget may have reduced the block size, so everything downstream uses
+    // its figure rather than --batch directly.
+    let reads_per_unit = mem.block_records;
+    info!(
+        "memory budget {} MiB: reader depth {}, worker depth {}, block {} reads, \
+         output staging {} MiB/thread (projected peak {} MiB)",
+        mem.total >> 20,
+        mem.reader_depth,
+        mem.worker_depth,
+        mem.block_records,
+        mem.out_total >> 20,
+        mem.projected_peak(num_threads, pe2_exists) >> 20
+    );
+
     let prefix1 = outdir.to_string() + "/" + &get_fastq_prefix(&input_config.pe1_fastq);
-    
-    // 仅在PE2存在时获取file2和prefix2
-    let file2_option = if pe2_exists {
-        Some(File::open(&input_config.pe2_fastq)?)
-    } else {
-        None
-    };
-    
     let prefix2 = if pe2_exists {
         outdir.to_string() + "/" + &get_fastq_prefix(&input_config.pe2_fastq)
     } else {
         String::new()
     };
 
-    // Merge PE标记 - 仅当PE2存在时才开启
-    // let actual_merge_pe = merge_pe_bool && pe2_exists;
+    let files = Arc::new(OutputFiles::build(interner, &prefix1, &prefix2));
+    let paths = Arc::new(files.paths.clone());
+    let n_files = files.len();
 
-    // 设置worker线程的channels
-    let mut channels = Vec::new();
-    let (io_tx, io_rx) = std::sync::mpsc::channel();
-
-    // 共享数据结构
-    let five_artificial_idx_map = Arc::new(five_artificial_idx_map);
-    let three_artificial_map = Arc::new(three_artificial_map);
-    let five_index_map = Arc::new(five_index_map);
-    let three_index_map = Arc::new(three_index_map);
-    let five_artificial_id_map = Arc::new(five_artificial_id_map);
-    let three_artificial_id_map = Arc::new(three_artificial_id_map);
-    let five_art_seed_map = Arc::new(five_art_seed_map);
-    let three_art_seed_map = Arc::new(three_art_seed_map);
-
-    // 创建工作线程 - 根据是否为PE模式创建不同类型的线程
-    let mut handles = Vec::new();
-    for _ in 0..num_threads {
-        let five_artificial_idx_map = Arc::clone(&five_artificial_idx_map);
-        let three_artificial_map = Arc::clone(&three_artificial_map);
-        let five_index_map = Arc::clone(&five_index_map);
-        let three_index_map = Arc::clone(&three_index_map);
-        let five_artificial_id_map = Arc::clone(&five_artificial_id_map);
-        let three_artificial_id_map = Arc::clone(&three_artificial_id_map);
-        let five_art_seed_map = Arc::clone(&five_art_seed_map);
-        let three_art_seed_map = Arc::clone(&three_art_seed_map);
-        let (tx, rx) = std::sync::mpsc::channel::<(Vec<String>, Vec<String>)>();
-        let rx = Arc::new(Mutex::new(rx));
-        channels.push((tx, Arc::clone(&rx)));
-
-        let prefix1_clone = prefix1.clone();
-        let prefix2_clone = prefix2.clone();
-        let io_tx_clone = Arc::new(Mutex::new(io_tx.clone()));
-
-        let trim_config = trim_config.clone();
-        let align_config = align_config.clone();
-        let input_config = input_config.clone(); // CLONE HERE
-        // 根据模式创建不同类型的处理线程
-        if pe2_exists {
-            let handle = thread::spawn(move || {
-                for pair in rx.lock().unwrap().iter() {
-                    if pair.0.is_empty() && pair.1.is_empty() {
-                        break;
-                    }
-                    process_reads_pe(&five_artificial_idx_map, &three_artificial_map, &five_index_map, &three_index_map,
-                        &five_artificial_id_map, &three_artificial_id_map, &five_art_seed_map, &three_art_seed_map,
-                        five_art_length, &prefix1_clone, &prefix2_clone, pair, io_tx_clone.lock().unwrap().clone(), &input_config, &align_config, &trim_config);
-                }
-            });
-            handles.push(handle);
-        } else {
-            let handle = thread::spawn(move || {
-                for reads1 in rx.lock().unwrap().iter() {
-                    process_reads_se(&five_artificial_idx_map, &three_artificial_map, &five_index_map, &three_index_map,
-                        &five_artificial_id_map, &three_artificial_id_map, &five_art_seed_map, &three_art_seed_map,
-                        five_art_length, &prefix1_clone, reads1.0, io_tx_clone.lock().unwrap().clone(),&input_config, &align_config, &trim_config);
-                }
-            });
-            handles.push(handle);
-        }
+    // Writers: enough to keep a fast NVMe busy without thrashing the page cache.
+    let n_writers = num_threads.clamp(1, 4);
+    let mut writer_txs: Vec<SyncSender<OutChunk>> = Vec::with_capacity(n_writers);
+    let mut writer_handles = Vec::with_capacity(n_writers);
+    for _ in 0..n_writers {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OutChunk>(16);
+        writer_txs.push(tx);
+        let paths = Arc::clone(&paths);
+        writer_handles.push(thread::spawn(move || writer_thread(rx, paths)));
     }
 
-    // Create cache channel thread
-    let (tx, rx) = std::sync::mpsc::channel();
-    let cache_handle = thread::spawn(move || {
-        cache_channel(io_rx, tx, (batch/10) as usize);
-    });
+    let refs = Arc::new(refs);
+    let learned = Arc::new(learned);
+    let ambiguous_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let est_bytes = reads_per_unit * 4 * 128;
 
-    // Create async IO thread
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let io_handle = rt.spawn(async move {
-        process_io(rx).await;
-    });
-
-    // Memory-map the PE1 file
-    let mmap1 = unsafe { MmapOptions::new().map(&file1)? };
-    
-    // 为不同的输入格式优化读取策略
-    let reader1: Box<dyn std::io::BufRead> = if input_config.pe1_fastq.ends_with(".gz") || input_config.pe1_fastq.ends_with(".gzip") {
-        Box::new(BufReader::with_capacity(131_072, GzDecoder::new(&mmap1[..])))
+    // Readers: one per mate so the two gzip streams inflate concurrently.
+    // Bounded queues keep at most a few blocks in flight per mate.
+    let (r1_tx, r1_rx) = std::sync::mpsc::sync_channel::<ReadBlock>(mem.reader_depth);
+    let pe1_path = input_config.pe1_fastq.clone();
+    // Split the decode budget between the two mates, which inflate concurrently.
+    let decode_threads = if pe2_exists {
+        (num_threads / 2).clamp(1, 4)
     } else {
-        Box::new(BufReader::with_capacity(262_144, &mmap1[..]))
+        num_threads.clamp(1, 8)
+    };
+    let reader1_handle = thread::spawn(move || {
+        reader_thread(pe1_path, reads_per_unit, est_bytes, decode_threads, r1_tx)
+    });
+
+    let (reader2_handle, r2_rx) = if pe2_exists {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReadBlock>(mem.reader_depth);
+        let pe2_path = input_config.pe2_fastq.clone();
+        (
+            Some(thread::spawn(move || {
+                reader_thread(pe2_path, reads_per_unit, est_bytes, decode_threads, tx)
+            })),
+            Some(rx),
+        )
+    } else {
+        (None, None)
     };
 
-    let mut t: usize = 0;
-    let mut m: usize = 0;
+    let mut channels = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..num_threads {
+        let refs = Arc::clone(&refs);
+        let files = Arc::clone(&files);
+        let learned = Arc::clone(&learned);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(ReadBlock, ReadBlock)>(mem.worker_depth);
+        channels.push(tx);
 
-    if pe2_exists {
-        // 双端模式优化
-        let file2 = file2_option.unwrap();
-        let mmap2 = unsafe { MmapOptions::new().map(&file2)? };
-        let reader2: Box<dyn std::io::BufRead> = if input_config.pe2_fastq.ends_with(".gz") || input_config.pe2_fastq.ends_with(".gzip") {
-            Box::new(BufReader::with_capacity(131_072, GzDecoder::new(&mmap2[..])))
-        } else {
-            Box::new(BufReader::with_capacity(262_144, &mmap2[..]))
+        let writer_txs = writer_txs.clone();
+        let ambiguous_total = Arc::clone(&ambiguous_total);
+        let dev = dev.clone_handle();
+        let trim_config = trim_config.clone();
+        let align_config = align_config.clone();
+        let input_config = input_config.clone();
+
+        handles.push(thread::spawn(move || {
+            let mut st = WorkerState {
+                cls1: Vec::with_capacity(reads_per_unit),
+                cls2: Vec::with_capacity(reads_per_unit),
+                ext: HashMap::new(),
+                out: OutBufs::new(n_files, writer_txs, &mem),
+                ambiguous_hits: 0,
+                #[cfg(feature = "gpu")]
+                gpu_packed: Vec::new(),
+                #[cfg(feature = "gpu")]
+                gpu_raw: Vec::new(),
+                #[cfg(feature = "gpu")]
+                gpu_pre1: Vec::new(),
+                #[cfg(feature = "gpu")]
+                gpu_pre2: Vec::new(),
+            };
+            for (blk1, blk2) in rx.iter() {
+                if blk1.is_empty() && blk2.is_empty() {
+                    break;
+                }
+                // Seed each block's overlay with what pretrain learned.
+                st.ext.clear();
+                for (k, v) in learned.iter() {
+                    st.ext.insert(k.clone(), *v);
+                }
+                process_pair(
+                    &refs,
+                    &files,
+                    blk1,
+                    blk2,
+                    &mut st,
+                    &input_config,
+                    &align_config,
+                    &trim_config,
+                    lowquality_id,
+                    &dev,
+                );
+            }
+            st.out.flush_all();
+            ambiguous_total.fetch_add(st.ambiguous_hits, std::sync::atomic::Ordering::Relaxed);
+        }));
+    }
+    drop(writer_txs);
+
+    let mut total_reads: usize = 0;
+    let mut thread_load = vec![0usize; num_threads];
+
+    // Both readers emit blocks of the same size in order, so the nth block from
+    // each mate covers the same record range.
+    loop {
+        let mut blk1 = match r1_rx.recv() {
+            Ok(b) => b,
+            Err(_) => break,
+        };
+        let mut blk2 = match r2_rx.as_ref() {
+            Some(rx) => match rx.recv() {
+                Ok(b) => b,
+                Err(_) => break,
+            },
+            None => ReadBlock::new(),
         };
 
-        // 为PE读取预分配缓冲区
-        let mut pe1_buffer: Vec<String> = Vec::with_capacity(reads_per_unit * 4);
-        let mut pe2_buffer: Vec<String> = Vec::with_capacity(reads_per_unit * 4);
-        
-        // 追踪已分配的线程工作
-        let mut thread_load = vec![0; num_threads];
-
-        for (line1, line2) in reader1.lines().zip(reader2.lines()) {
-            let line1 = line1.unwrap();
-            let line2 = line2.unwrap();
-            pe1_buffer.push(line1);
-            pe2_buffer.push(line2);
-            m += 1;
-            
-            if m % (reads_per_unit * 4) == 0 {
-                // 选择负载最低的线程
-                t = thread_load.iter().enumerate()
-                     .min_by_key(|&(_, load)| load)
-                     .map(|(idx, _)| idx)
-                     .unwrap_or(0);
-                
-                channels[t].0.send((pe1_buffer, pe2_buffer)).unwrap();
-                thread_load[t] += 1;
-                
-                // 重新分配新的缓冲区
-                pe1_buffer = Vec::with_capacity(reads_per_unit * 4);
-                pe2_buffer = Vec::with_capacity(reads_per_unit * 4);
+        if pe2_exists {
+            // The old line-wise `zip` stopped at the shorter file; match that.
+            let n = blk1.recs.len().min(blk2.recs.len());
+            if n == 0 {
+                break;
             }
+            blk1.recs.truncate(n);
+            blk2.recs.truncate(n);
+            total_reads += n;
+        } else {
+            if blk1.recs.is_empty() {
+                break;
+            }
+            total_reads += blk1.recs.len();
         }
-        
-        // 处理剩余数据
-        if !pe1_buffer.is_empty() {
-            channels[t].0.send((pe1_buffer, pe2_buffer)).unwrap();
+
+        let t = thread_load
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, load)| load)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        thread_load[t] += 1;
+        if channels[t].send((blk1, blk2)).is_err() {
+            break;
         }
-        
-        info!("Total handle paired reads: {} x 2", m/4);
+    }
+
+    let mates = if pe2_exists { 2 } else { 1 };
+    if pe2_exists {
+        info!("Total handle paired reads: {} x 2", total_reads);
     } else {
-        // 单端模式优化 - 类似双端模式的优化
-        // 预分配单端模式的缓冲区
-        let mut pe1_buffer: Vec<String> = Vec::with_capacity(reads_per_unit * 4);
-        let empty_buffer: Vec<String> = Vec::new();
-        
-        // 追踪已分配的线程工作以实现负载均衡
-        let mut thread_load = vec![0; num_threads];
-
-        // 使用优化的缓冲区读取方式
-        let mut lines = reader1.lines();
-        let mut batch_size = 0;
-        
-        while let Some(Ok(line)) = lines.next() {
-            pe1_buffer.push(line);
-            m += 1;
-            batch_size += 1;
-            
-            // 每读取完一个完整的reads批次，就分配给负载最低的线程
-            if batch_size == reads_per_unit * 4 {
-                // 选择负载最低的线程处理当前批次
-                t = thread_load.iter()
-                    .enumerate()
-                    .min_by_key(|&(_, load)| load)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                
-                // 直接移动所有权，不再复制数据
-                let buffer_to_send = std::mem::replace(&mut pe1_buffer, Vec::with_capacity(reads_per_unit * 4));
-                
-                // 发送数据到处理线程
-                channels[t].0.send((buffer_to_send, empty_buffer.clone())).unwrap();
-                thread_load[t] += 1;
-                
-                // 重置批次计数
-                batch_size = 0;
-            }
-        }
-        
-        // 处理剩余的不完整批次
-        if !pe1_buffer.is_empty() {
-            // 优先发送给负载最低的线程
-            t = thread_load.iter()
-                .enumerate()
-                .min_by_key(|&(_, load)| load)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-                
-            channels[t].0.send((pe1_buffer, empty_buffer)).unwrap();
-        }
-        
-        info!("Total handled single-end reads: {}", m/4);
+        info!("Total handled single-end reads: {}", total_reads);
     }
 
-    // Close channels
-    for channel in &channels {
-        let _ = channel.0.send((Vec::new(), Vec::new())); 
+    for tx in &channels {
+        let _ = tx.send((ReadBlock::new(), ReadBlock::new()));
     }
+    drop(channels);
 
-    // 关闭所有发送端
-    for channel in channels {
-        drop(channel); // 关闭发送端
-    }
-
-    // 等待所有线程完成
+    let mut worker_panic = false;
     for handle in handles {
-        let _ = handle.join();
+        if handle.join().is_err() {
+            worker_panic = true;
+        }
+    }
+    if worker_panic {
+        return Err(std::io::Error::other("a worker thread panicked"));
     }
 
-    drop(io_tx);
-
-    cache_handle.join().unwrap();
-
-    // 等待异步IO线程完成，处理异步IO线程的结果
-    match rt.block_on(io_handle) {
-        Ok(_) => {},
-        Err(e) => {
-            error!("Error in async IO: {:?}", e);
-            thread_error = Some(std::io::Error::new(std::io::ErrorKind::Other, "Error in async IO"));
+    for h in writer_handles {
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(std::io::Error::other("a writer thread panicked")),
         }
     }
 
-    // 检查线程是否出现错误
-    if let Some(error) = thread_error {
-        return Err(error);
+    match reader1_handle.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(std::io::Error::other("the PE1 reader thread panicked")),
+    }
+    if let Some(h) = reader2_handle {
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(std::io::Error::other("the PE2 reader thread panicked")),
+        }
     }
 
-    let duration = start.elapsed();
-    info!("Time elapsed in seg_pe() is: {:?}", duration);
+    let ambiguous = ambiguous_total.load(std::sync::atomic::Ordering::Relaxed);
+    if ambiguous > 0 {
+        let pct = 100.0 * ambiguous as f64 / (total_reads.max(1) * mates) as f64;
+        let action = match refs.ambiguity {
+            AmbiguityPolicy::Report => "kept (first equally-close adapter wins)",
+            AmbiguityPolicy::Separate => "written to the _ambiguous outputs",
+            AmbiguityPolicy::Unclassified => "treated as unclassified",
+        };
+        warn!(
+            "{} reads ({:.4}%) matched two or more adapters equally well but with \
+             different index labels; {}. Use --ambiguous to change this.",
+            ambiguous, pct, action
+        );
+    }
+
+    info!("Time elapsed in seg_pe() is: {:?}", start.elapsed());
     Ok(())
 }
 
-// 添加SIMD优化的序列处理函数
+// ---------------------------------------------------------------------------
+// Sequence search
+// ---------------------------------------------------------------------------
 
-#[allow(unused_imports)]
-#[cfg(target_arch = "x86_64")]
-mod simd_ops {
-    // No need to import all, just what we need
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8}; // Import only what's needed
-    
-    // SIMD optimized reverse complement
-    pub unsafe fn reverse_complement_avx2(input: &str) -> String {
-        let len = input.len();
-        // Create result vector but only use it when needed
-        let _result = vec![0u8; len]; // Use _ to indicate intentionally unused for now
-        
-        // Simplified implementation for now
-        // This is a placeholder - real implementation would use AVX2
-        super::reverse_complement(input)
+/// Non-overlapping occurrences of `needle` in `haystack`, latest first, written
+/// into `out`.
+///
+/// This replaces a `Regex::new` per call: the needle is a plain nucleotide
+/// seed, so `memchr`'s SIMD substring searcher does the same job without
+/// compiling anything or allocating a result vector per read.
+fn find_subseq_rev(haystack: &[u8], needle: &[u8], out: &mut Vec<i16>) {
+    out.clear();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return;
     }
-    
-    // SIMD optimized sequence search
-    pub unsafe fn sequence_search_avx2(haystack: &str, needle: &str) -> Vec<i16> {
-        let _needle_len = needle.len();
-        let _haystack_len = haystack.len();
-        let _positions: Vec<i16> = Vec::new();
-        
-        // Simple implementation for now
-        super::regrex_sarch(haystack, needle)
-    }
-}
-
-// 优化的反向互补函数
-pub fn fast_reverse_complement(input: &str) -> String {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { simd_ops::reverse_complement_avx2(input) };
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut base = 0usize;
+    while base + needle.len() <= haystack.len() {
+        match finder.find(&haystack[base..]) {
+            Some(p) => {
+                let at = base + p;
+                out.push(at as i16);
+                base = at + needle.len(); // non-overlapping
+            }
+            None => break,
         }
     }
-    
-    // 回退到标准实现
-    reverse_complement(input)
+    out.reverse();
 }
 
-// 优化的序列搜索函数
-pub fn fast_sequence_search(haystack: &str, needle: &str) -> Vec<i16> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { simd_ops::sequence_search_avx2(haystack, needle) };
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `find_subseq_rev` replaced a per-call `Regex`; it has to agree with the
+    /// matcher it replaced, including the non-overlapping and reversed-order
+    /// conventions the callers rely on.
+    #[test]
+    fn subseq_search_agrees_with_the_matcher_it_replaced() {
+        let alphabet = b"ACGT";
+        let mut seed: u64 = 0xDEAD_BEEF_CAFE_1234;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut got = Vec::new();
+        for _ in 0..3000 {
+            let hl = (rnd() % 60) as usize;
+            let nl = 1 + (rnd() % 6) as usize;
+            let hay: Vec<u8> = (0..hl).map(|_| alphabet[(rnd() % 4) as usize]).collect();
+            let ndl: Vec<u8> = (0..nl).map(|_| alphabet[(rnd() % 4) as usize]).collect();
+            find_subseq_rev(&hay, &ndl, &mut got);
+            let want = SeqMatcher::new(&ndl).find_all_rev(&hay);
+            assert_eq!(got, want, "hay={:?} needle={:?}", hay, ndl);
         }
     }
-    
-    // 回退到标准实现
-    regrex_sarch(haystack, needle)
 }
 
 fn main() {
-    // Initialize logging
     env_logger::init();
 
-    let mut args = Args::parse();  // Add 'mut' keyword here
-    
-    // Validate that PE1 exists
+    let mut args = Args::parse();
+
     if !Path::new(&args.pe1_fastq).exists() {
         error!("PE1 FASTQ file not found: {}", args.pe1_fastq);
         std::process::exit(1);
     }
-    
-    // Log whether we're in single or paired-end mode
+
     if args.pe2_fastq.is_empty() {
         info!("Running in single-end mode with PE1 file only");
     } else if !Path::new(&args.pe2_fastq).exists() {
         warn!("PE2 FASTQ file not found: {}. Running in single-end mode.", args.pe2_fastq);
-        // Simply modify the pe2_fastq field directly instead of creating a new struct
         args.pe2_fastq = String::new();
     }
 
-    // five_art_length is not a field of InputConfig, so store it separately
-    // let mut five_art_length = 0;
     let input_config = InputConfig {
         five_art_fa: args.five_art_fa.clone(),
         three_art_fa: args.three_art_fa.clone(),
@@ -1514,55 +1836,73 @@ fn main() {
         batch: args.batch,
         train: args.train,
         merge_pe: args.merge_pe,
+        max_mem: args.max_mem,
     };
 
-    let proceed_result = proceed_artidx_map(&input_config.five_art_fa, &input_config.three_art_fa, &input_config.five_idx_fa, &input_config.three_idx_fa, args.seed_len);
-    if let Ok((fa_length, five_artificial_idx_map, five_index_map, three_artificial_map, three_index_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map)) = proceed_result {
-        let five_art_length = fa_length;
+    let mut interner = Interner::new();
+    let lowquality_id = interner.intern("lowquality");
 
-        let trim_config = TrimConfig {
-            qual_trim: args.qual_trim,
-            n_trim: args.n_trim,
-            length_offset: args.length_offset,
-            ascii_offset: args.quality_ascii_offset,
-            poly_trim: if args.poly_trim > 0 { Some(args.poly_trim) } else { None },
-            trim_name: args.trim_name,
-            trim_bool: args.qual_trim > 0 || args.n_trim ||  args.poly_trim > 0
-        };
-        
-        let align_config = AlignConfig {
-            seed_len: args.seed_len,
-            error_tolerance: args.error_tolerance,
-            match_score: args.match_score,
-            error_score: args.error_score,
-            gap_open_score: args.gap_open_score,
-            gap_extend_score: args.gap_extend_score,
-        };
-        
-        let pretrain_result = pretrain(
-            args.train, five_art_length, five_artificial_idx_map, five_index_map.clone(),
-            three_artificial_map.clone(), three_index_map.clone(), five_artificial_id_map.clone(), three_artificial_id_map.clone(),
-            five_art_seed_map.clone(), three_art_seed_map.clone(), &input_config, &align_config, &trim_config);
-        
-        match pretrain_result {
-            Ok(five_artificial_idx_map_ext) => {
-                match seg_pe(
-                    five_art_length, five_artificial_idx_map_ext, five_index_map, three_artificial_map, three_index_map,
-                    five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map, &input_config, &align_config, &trim_config) {
-                    Ok(_) => info!("Processing completed successfully"),
-                    Err(err) => {
-                        error!("Error during processing: {}", err);
-                        std::process::exit(1);
-                    }
-                }
-            },
-            Err(err) => {
-                error!("Error during pretrain: {}", err);
-                std::process::exit(1);
-            }
+    let refs = match proceed_artidx_map(
+        &input_config.five_art_fa,
+        &input_config.three_art_fa,
+        &input_config.five_idx_fa,
+        &input_config.three_idx_fa,
+        args.seed_len,
+        args.error_tolerance as usize,
+        AmbiguityPolicy::parse(&args.ambiguous),
+        &mut interner,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            error!("Error during map initialization: {:?}", e);
+            std::process::exit(1);
         }
-    } else {
-        error!("Error during map initialization: {:?}", proceed_result.err());
-        std::process::exit(1);
+    };
+
+    let trim_config = TrimConfig {
+        qual_trim: args.qual_trim,
+        n_trim: args.n_trim,
+        length_offset: args.length_offset,
+        ascii_offset: args.quality_ascii_offset,
+        poly_trim: if args.poly_trim > 0 { Some(args.poly_trim) } else { None },
+        trim_name: args.trim_name,
+        trim_bool: args.qual_trim > 0 || args.n_trim || args.poly_trim > 0,
+    };
+
+    let align_config = AlignConfig {
+        seed_len: args.seed_len,
+        error_tolerance: args.error_tolerance,
+        match_score: args.match_score,
+        error_score: args.error_score,
+        gap_open_score: args.gap_open_score,
+        gap_extend_score: args.gap_extend_score,
+    };
+
+    let learned = pretrain(
+        args.train,
+        &refs,
+        &input_config,
+        &align_config,
+        &trim_config,
+        lowquality_id,
+    );
+
+    let dev = Device::select(&args.device, &refs, args.error_tolerance as u32);
+
+    match seg_pe(
+        refs,
+        &interner,
+        learned,
+        &input_config,
+        &align_config,
+        &trim_config,
+        lowquality_id,
+        &dev,
+    ) {
+        Ok(_) => info!("Processing completed successfully"),
+        Err(err) => {
+            error!("Error during processing: {}", err);
+            std::process::exit(1);
+        }
     }
 }

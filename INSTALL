@@ -6,19 +6,139 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
 or update rust/cargo
+
 ```
 rustup update stable
 ```
 
-## 0x02 build
+SegPE needs the toolchain version named by `rust-version` in Cargo.toml.
+
+### A C compiler is required
+
+`mimalloc` (the allocator SegPE installs as its global allocator) compiles its C
+sources through the `cc` crate, so a working C compiler must be on the machine:
+
+| Platform | What to install |
+|---|---|
+| Linux | `gcc` or `clang` (`build-essential` / `gcc` package) |
+| macOS | Xcode Command Line Tools: `xcode-select --install` |
+| Windows | The MSVC build tools that the `x86_64-pc-windows-msvc` Rust toolchain already requires |
+
+Nothing else needs a C toolchain: gzip, BGZF, bzip2 and zstd all use pure-Rust backends
+(zlib-rs, libbz2-rs-sys, ruzstd), and no cmake is involved.
+
+## 0x02 Build
+
 ```
 cd SegPE
 cargo build --release
+```
 
-## SIMD
-# Intel x86 amd64, edit Cargo.toml firstly
-cargo build --features simd_avx2 --release
+That is the whole build. AVX2 (x86-64) and NEON (aarch64) kernels are selected at
+runtime, so there is nothing to pick per CPU — the `simd_avx2` / `simd_neon` feature
+flags of earlier versions are gone along with the block-aligner dependency they
+configured.
 
-# Arm aarch64, default
-cargo build --features simd_neon --release
+## 0x03 Apple Silicon (M1/M2/M3/M4)
+
+The ordinary `cargo build --release` is all that is needed. Points worth knowing:
+
+**Build natively for `aarch64-apple-darwin`, not under Rosetta.** NEON is part of the
+ARMv8 baseline, so the vector kernels are always compiled in and always used on a native
+build. An x86-64 build running under Rosetta 2 takes the AVX2 path's runtime check,
+which fails there (Rosetta does not implement AVX), and silently falls back to scalar
+code. Confirm the toolchain first:
+
+```
+rustc -vV | grep host          # expect: host: aarch64-apple-darwin
+```
+
+If it reports `x86_64-apple-darwin`, install the native toolchain:
+
+```
+rustup target add aarch64-apple-darwin
+cargo build --release --target aarch64-apple-darwin
+```
+
+**Set `--max-mem` explicitly.** SegPE sizes its queues and staging buffers from what the
+OS reports as available memory. That query is implemented for Linux (`/proc/meminfo`) and
+Windows (`GlobalMemoryStatusEx`); on macOS it is not, so the planner falls back to a
+conservative 512 MiB ceiling. On a machine with plenty of unified memory, raise it:
+
+```
+segpe ... --max-mem 4096      # 4 GiB ceiling
+```
+
+Everything still runs correctly at the default — the ceiling only bounds how much work
+is kept in flight — but a larger one lets more threads stay busy.
+
+**Metal GPU is optional and rarely a win.** See 0x04.
+
+## 0x04 Optional GPU backend
+
+```
+cargo build --release --features gpu
+```
+
+This adds a wgpu compute backend, selected with `--device auto|cpu|gpu`:
+
+| Platform | Backend wgpu picks |
+|---|---|
+| macOS (Apple Silicon and Intel) | Metal |
+| Linux | Vulkan |
+| Windows | Vulkan or DX12 |
+
+On macOS the extra dependencies are `metal`, `objc`, `core-foundation` and
+`core-graphics-types` — Rust bindings to frameworks the system already ships, so Xcode
+Command Line Tools (already required above) cover it. No Vulkan SDK, no MoltenVK.
+
+Measured on an RTX 4090 and on a GB10, the GPU path is **slower end to end** than the CPU
+path (1.4× and 7.2× slower respectively) even though the kernel itself runs 26–443×
+faster: the search it accelerates is not this pipeline's bottleneck, and when the CPU can
+build its variant index it never performs that search at all. Apple Silicon has not been
+measured, but its integrated GPU and unified memory put it in the same category as the
+GB10, so expect the same outcome. `--device auto` therefore stays on the CPU unless the
+adapter set is too large to index — which for 384 × 16 bp adapters happens at
+`--error-tolerance 4`.
+
+## 0x05 A note on input compression
+
+SegPE detects the container from its magic bytes, so the file extension does not matter.
+Plain, gzip, BGZF, bzip2 and zstd are all read, and every one of them as a multi-member
+or multi-frame stream.
+
+BGZF — what `bgzip` writes — is the one worth choosing deliberately. It records each
+member's compressed size in the member header, so the block boundaries can be found
+without inflating anything and the blocks can then be inflated on several threads.
+Measured on 2.5M read pairs, Linux x86-64:
+
+| Input | Time |
+|---|---|
+| uncompressed | 0.41 s |
+| BGZF | 0.48 s |
+| ordinary gzip | 1.45 s |
+
+Plain gzip cannot be split that way — locating its members means decompressing them — so
+it stays single-threaded per file.
+
+```
+bgzip -@ 8 -c reads.fq > reads.fq.gz     # bgzip ships with htslib / the tabix package
+```
+
+## 0x06 Prebuilt binaries
+
+`bin/` holds builds for:
+
+- `segpe-v0.2.0-linux-x86_64`
+- `segpe-v0.2.0-linux-aarch64`
+- `segpe-v0.2.0-windows-x86_64.exe`
+
+No macOS build is shipped — none of the machines used to produce this release runs macOS.
+Build it from source with 0x02 above.
+
+## 0x07 Verify the build
+
+```
+cargo test --release          # 25 tests, no network or GPU needed
+segpe --version               # expect: segpe version 0.2.0
 ```
