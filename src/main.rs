@@ -112,13 +112,13 @@ struct Args {
     #[arg(long, default_value_t = false)]
     n_trim: bool,
 
-    /// The minimum retention length after removing low quality values. If it is shorter than this length, it will be classified as low quality
-    #[arg(long, default_value_t = 50)]
-    length_offset: usize,
-
     /// Whether to trim poly-A/C/G/T at both ends
     #[arg(long, default_value_t = 0)]
     poly_trim: usize,
+
+    /// The minimum retention length after removing low quality values. If it is shorter than this length, it will be classified as low quality
+    #[arg(long, default_value_t = 50)]
+    length_offset: usize,
 
      /// Number of cucurrency threads
      #[arg(short, long, default_value_t = 8)]
@@ -388,10 +388,13 @@ fn classify_reads_with_trim(
                                 let overlapping_len = pos+align_config.seed_len+j;                                                              
                                 // Additional safety checks for indexing
                                 if overlapping_len >= align_config.seed_len && 
-                                   pos + overlapping_len < art_seq.len() && 
+                                   overlapping_len <= art_seq.len() &&
                                    read_len > align_config.seed_len + j + pos && 
                                    read_len - align_config.seed_len - j - pos < reads[i*4+1].len() {
-                                    let res = block_align(&art_seq[0..pos+overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
+                                    // reference and query must both be `overlapping_len` long:
+                                    // `pos` is already counted inside overlapping_len, adding it again
+                                    // leaves a `pos`-base overhang that the global alignment pays gaps for
+                                    let res = block_align(&art_seq[0..overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
                                     if res.score > max_score3 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
                                         max_score3 = res.score;
                                         right_trim_pos = read_len-align_config.seed_len-j-pos;
@@ -603,10 +606,13 @@ fn classify_reads_no_trim(
                                 let overlapping_len = pos+align_config.seed_len+j;                                                              
                                 // Additional safety checks for indexing
                                 if overlapping_len >= align_config.seed_len && 
-                                   pos + overlapping_len < art_seq.len() && 
+                                   overlapping_len <= art_seq.len() &&
                                    read_len > align_config.seed_len + j + pos && 
                                    read_len - align_config.seed_len - j - pos < reads[i*4+1].len() {
-                                    let res = block_align(&art_seq[0..pos+overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
+                                    // reference and query must both be `overlapping_len` long:
+                                    // `pos` is already counted inside overlapping_len, adding it again
+                                    // leaves a `pos`-base overhang that the global alignment pays gaps for
+                                    let res = block_align(&art_seq[0..overlapping_len], &reads[i*4+1][read_len-align_config.seed_len-j-pos..], align_config.match_score, align_config.error_score, align_config.gap_open_score, align_config.gap_extend_score);
                                     if res.score > max_score3 && res.score >= overlapping_len as i32 - align_config.error_tolerance as i32 {
                                         max_score3 = res.score;
                                         right_trim_pos = read_len-align_config.seed_len-j-pos;
@@ -695,7 +701,7 @@ fn process_reads_se(
 ) {
     let start = Instant::now();
     let idx_loc = input_config.idx_loc;
-    let (cls1, _) = if trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some() {
+    let (cls1, _) = if trim_config.trim_bool {
         classify_reads_with_trim(
         five_artificial_idx_map, three_artificial_map,
         five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
@@ -782,7 +788,7 @@ fn process_reads_pe(
     let mut results = Vec::with_capacity(reads_count);
 
     // 处理reads1和reads2
-    let (cls1, _) = if trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some() {
+    let (cls1, _) = if trim_config.trim_bool {
         classify_reads_with_trim(
         five_artificial_idx_map, three_artificial_map,
         five_index_map, three_idx_map, five_artificial_id_map, three_artificial_id_map, five_art_seed_map, three_art_seed_map,
@@ -1246,7 +1252,7 @@ fn seg_pe(
                 for reads1 in rx.lock().unwrap().iter() {
                     process_reads_se(&five_artificial_idx_map, &three_artificial_map, &five_index_map, &three_index_map,
                         &five_artificial_id_map, &three_artificial_id_map, &five_art_seed_map, &three_art_seed_map,
-                        five_art_length, &prefix1_clone, reads1.0, io_tx_clone.lock().unwrap().clone(), &input_config, &align_config, &trim_config);
+                        five_art_length, &prefix1_clone, reads1.0, io_tx_clone.lock().unwrap().clone(),&input_config, &align_config, &trim_config);
                 }
             });
             handles.push(handle);
@@ -1521,6 +1527,7 @@ fn main() {
             ascii_offset: args.quality_ascii_offset,
             poly_trim: if args.poly_trim > 0 { Some(args.poly_trim) } else { None },
             trim_name: args.trim_name,
+            trim_bool: args.qual_trim > 0 || args.n_trim ||  args.poly_trim > 0
         };
         
         let align_config = AlignConfig {

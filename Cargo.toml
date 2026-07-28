@@ -53,10 +53,13 @@ flate2 = "1.0.28"
 env_logger = "0.11.3"
 log = "0.4.21"
 
-## Mac aarch64 architect change to below setting
-# [target.'cfg(target_arch = "aarch64")'.dependencies]
-# block-aligner = { version = "0.5", features = ["simd_neon"] }
+## Both blocks are target-gated, so they can stay enabled at the same time:
+## resolver v2 (edition 2021) ignores the one that does not match the host.
 
-## Intel x86 amd64 architect change to below setting
+## Mac / Linux aarch64
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+block-aligner = { version = "0.5", features = ["simd_neon"] }
+
+## Intel x86 amd64
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 block-aligner = { version = "0.5", features = ["simd_avx2"] }

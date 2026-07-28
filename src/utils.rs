@@ -301,6 +301,7 @@ pub struct TrimConfig {
     pub ascii_offset: u8,
     pub poly_trim: Option<usize>,
     pub trim_name: bool,
+    pub trim_bool: bool
 }
 
 #[derive(Clone, Debug)]
