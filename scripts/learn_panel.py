@@ -1,6 +1,6 @@
 """Incremental substitution calibration for independently labelled A/C/G/T barcode controls.
 
-Shadow evaluation only. Each input TSV has columns name, observed, quality (Phred+33),
+Each training/evaluation TSV has columns name, observed, quality (Phred+33),
 without a header. Panel TSV has sample, barcode. UNKNOWN denotes a negative control.
 """
 import argparse
@@ -22,11 +22,14 @@ def rows(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=["update", "evaluate"])
-    for name in ["panel", "data", "out"]:
+    p.add_argument("mode", choices=["update", "evaluate", "export"])
+    for name in ["panel", "out"]:
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--data", type=Path)
     p.add_argument("--cohort", required=True, help="Protocol/platform/round combination")
-    p.add_argument("--batch", required=True, help="Independent run or plate identifier")
+    p.add_argument("--batch", help="Independent run or plate identifier")
+    p.add_argument("--segment", choices=["R1-prefix","R1-suffix","R2-prefix","R2-suffix","I1","I2"],
+                   help="Position zero in the training TSV corresponds to the start of this segment")
     p.add_argument("--model", type=Path)
     p.add_argument("--odds", type=float, default=20, help="Minimum winner-to-runner-up odds")
     a = p.parse_args()
@@ -45,6 +48,18 @@ def main():
         model = json.loads(a.model.read_text(encoding="utf8"))
     if (model["version"],model["panel"],model["cohort"]) != (1,identity,a.cohort):
         p.error("model schema, cohort or panel differs")
+    if a.mode == "export":
+        if not a.model or not a.segment or not model["counts"] or not a.cohort or any(c in a.cohort for c in "\t\r\n"):
+            p.error("export needs a trained --model, --segment and a single-field --cohort")
+        lines = [f"segpe-substitutions-v1\t{a.cohort}\t{a.segment}\n"]
+        lines.extend(f"barcode\t{name}\t{seq}\n" for name,seq in sorted(panel.items()))
+        for key, values in sorted(model["counts"].items()):
+            lines.append("\t".join(["count",*key.split("/"),*map(str,values)])+"\n")
+        with a.out.open("x", encoding="utf8") as f:
+            f.writelines(lines)
+        return
+    if not a.batch or not a.data:
+        p.error("update and evaluate require --batch and --data")
     with a.data.open("rb") as f:
         digest = hashlib.file_digest(f,"sha256").hexdigest()
     if a.batch in model["batches"] or digest in model["files"]:

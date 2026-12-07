@@ -127,12 +127,12 @@ bgzip -@ 8 -c reads.fq > reads.fq.gz     # bgzip ships with htslib / the tabix p
 
 ## 0x06 Prebuilt binaries
 
-The 0.2.1 source ZIP contains the files needed to build SegPE. Follow section
+The 0.2.2 source ZIP contains the files needed to build SegPE. Follow section
 0x02 to produce a release executable for the current machine.
 
 ## 0x07 Verify the build
 
 ```
 cargo test --release --locked
-segpe --version               # expect: segpe version 0.2.1
+segpe --version               # expect: segpe version 0.2.2
 ```

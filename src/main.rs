@@ -17,6 +17,7 @@ mod bgzf;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod matcher;
+mod readthrough;
 mod panel;
 mod layout;
 mod ascend;
@@ -571,6 +572,7 @@ fn classify_block(
     // Per-read anchored adapter ids resolved elsewhere (the GPU kernel), or
     // `None` to resolve them here.
     precomputed: Option<&[(NameId, bool)]>,
+    pair_boundaries: &[Option<usize>],
 ) {
     cls_out.clear();
     cls_out.reserve(blk.recs.len());
@@ -740,7 +742,10 @@ fn classify_block(
 
         // 3' adapter
         let mut found3 = false;
-        if let Some(panel) = &refs.three_panel {
+        if let Some(&Some(end)) = pair_boundaries.get(i) {
+            right_trim_pos = end;
+            found3 = end < read_len;
+        } else if let Some(panel) = &refs.three_panel {
             let seq = blk.get(rec.seq);
             simd::reverse_into(&seq[read_len.saturating_sub(panel.length() + et)..], &mut reversed);
             if let Some(hit) = panel.classify(&reversed, et, refs.unknown_id) {
@@ -1121,6 +1126,15 @@ fn process_pair(
     #[cfg(not(feature = "gpu"))]
     let pre1: Option<&[(NameId, bool)]> = None;
 
+    let pair_boundaries: Vec<_> = if pe && !input_config.merge_pe && refs.three_artificial_len > 0
+        && refs.three_panel.is_none() && refs.three_index_map.is_empty() {
+        let max_tail = refs.three_seq_by_id.iter().flatten().map(Vec::len).max().unwrap_or(0).min(48);
+        blk1.recs.iter().zip(&blk2.recs).map(|(a, b)| {
+            readthrough::boundary(blk1.get(a.seq), blk2.get(b.seq), max_tail,
+                &refs.three_seq_by_id)
+        }).collect()
+    } else { Vec::new() };
+
     st.ext.clear();
     classify_block(
         refs,
@@ -1134,6 +1148,7 @@ fn process_pair(
         lowquality_id,
         &mut st.ambiguous_hits,
         pre1,
+        &pair_boundaries,
     );
 
     if pe {
@@ -1166,6 +1181,7 @@ fn process_pair(
             lowquality_id,
             &mut st.ambiguous_hits,
             pre2,
+            &pair_boundaries,
         );
 
         for i in 0..st.cls1.len() {
@@ -1614,6 +1630,7 @@ fn pretrain(
         lowquality_id,
         &mut 0,
         None,
+        &[],
     );
 
     if !input_config.pe2_fastq.is_empty() && Path::new(&input_config.pe2_fastq).exists() {
@@ -1630,6 +1647,7 @@ fn pretrain(
             lowquality_id,
             &mut 0,
             None,
+            &[],
         );
     }
 

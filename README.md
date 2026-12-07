@@ -115,9 +115,24 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --errors 1 -o output-inde
 
 `inspect` checks the declared barcodes for possible collisions. In `layout`, the error allowance applies to all required segments combined. Add `--indels` to allow insertions and deletions. Omit `--samples` to run quality control alone, for example with `--trim-q 15 --min-length 30`. For repeated barcode observations, `--online-cache` can reuse decisions within a run.
 
+**Per-barcode correction radius.** For fixed-length A/C/G/T barcodes at the start of R1, use `segpe layout --errors 1 --local-radius` with your input and sample sheets. SegPE allows a substitution for a barcode whose Hamming distance to every other sample’s barcode is at least three. Closely spaced barcodes require an exact match. This lets an isolated barcode retain its correction radius when other samples share a close pair. A near match from an unknown source can still enter a sample. Include nearby unknowns when validating thresholds and use `--quality-odds` and `--neighbor-odds` if quality evidence is available.
+
+**Recurrent barcode errors.** For a fixed-length A/C/G/T barcode at the start of R1, SegPE can assign a recurring one-base substitution by exact lookup. Train on two or more independently labelled control batches from the same library protocol and sequencing chemistry. Each control TSV contains the true sample name (or `UNKNOWN`), observed barcode and Phred+33 quality. Include nearby unknown barcodes at a representative frequency. An observation must meet the minimum support and Wilson lower confidence bound for the same sample in every control batch.
+
+```sh
+python scripts/learn_barcode_aliases.py --panel barcodes.tsv --controls plate1.tsv plate2.tsv --cohort library-A/chemistry-A/R1 --min-precision 0.85 --out aliases.tsv
+segpe layout --inputs inputs.tsv --samples samples.tsv --barcode-aliases aliases.tsv --alias-cohort library-A/chemistry-A/R1 -o results
+```
+
+`barcodes.tsv` has two tab-separated columns, sample and barcode. The Rust classifier checks the panel and cohort, then looks up each canonical or accepted observed barcode. By default other observations are rejected. To evaluate a further substitution against the expanded reference using Phred qualities, add `--errors 1 --quality-odds 64`. This can admit reads two substitutions from the original barcode. The training cutoff describes control data. Measure both correct recovery and unknown acceptance on an independent batch and revalidate the table when the protocol or chemistry changes.
+
 **HyperSeq library preparation.** Enter the sample barcode and adjacent primer sequences from the library design in the corresponding prefix or suffix columns of `samples.tsv`. Use the primer orientation observed in the FASTQ.
 
 **CygnusBio sequencing.** Enter one row in `inputs.tsv` per base-called FASTQ and sequencing round. Specify the symbols used by that round, for example `M=AC,K=GT` if that is how the FASTQ was exported. SegPE can use a single round or combine observations from the same molecule at the same base positions across multiple rounds. See the [library and sequencing guide](docs/library-layouts.zh.md) for examples.
+
+**Experimental Phred scoring.** On this development branch, add `--quality-odds 64` to `segpe layout --errors 1` to use base qualities when comparing non-exact substitution matches. Choose the threshold on independently labelled controls that include nearby unknown barcodes. Exact matches keep their existing behavior. The model supports fixed-length segments and four-base observations; see [scoring, limitations, and the model comparison](docs/quality-scoring.zh.md).
+
+**Training on library and sequencing controls.** Learn position-specific substitutions from independently labelled reads, export the counts with `learn_panel.py export`, and load them in Rust with `--quality-model` and `--quality-cohort`. The optional `--neighbor-odds` threshold tests a competing barcode one substitution away. See [input formats, training and independent validation](docs/protocol-calibration.zh.md).
 
 ## Benchmarks
 
@@ -159,6 +174,12 @@ Use a new directory for each run of the adapter command. It appends reads to exi
 
 `segpe layout` requires a new output directory. It writes `{sample}_R1.fastq` and, for paired-end data, `{sample}_R2.fastq`. The `counts.tsv` summary counts each template once, including reads assigned to `unclassified`, `ambiguous`, `conflict`, or a quality-filter category.
 
+For quality-based barcode correction, add `--canonical-only-correction` to the learned-alias configuration with `--errors 1 --quality-odds`. This accepts trained aliases exactly and restricts further substitutions to the original barcode sequences. Use negative controls to choose `--neighbor-odds` for the required false acceptance rate.
+
+For libraries with independently labelled negative controls, `scripts/learn_barcode_background.py --barcode-aliases aliases.tsv --controls batch1.tsv batch2.tsv --out background.tsv` estimates the frequencies of known and unknown observations. Run layout with the matching alias file and cohort, `--errors 1 --barcode-background background.tsv --min-posterior 0.9`. This estimates the most likely sample against both negative controls and competing samples using Phred scores. Select the probability threshold on a separate validation batch with a representative unknown fraction.
+
+In paired-end trimming with declared 3′ adapters, SegPE checks short adapter prefixes against the reverse-complement overlap of both mates. A uniquely supported insert boundary can resolve read-through shorter than the seed. This check runs on unmerged pairs with unindexed 3′ adapters.
+
 ## Documentation
 
 - [SegPE 0.2.1 feature guide on Feishu (Chinese)](https://zimablueai.feishu.cn/wiki/KS27w6a9NiWT2TkYagCcczJzn2f)
@@ -170,7 +191,7 @@ Use a new directory for each run of the adapter command. It appends reads to exi
 
 ## Version
 
-0.2.1, build-261126
+0.2.2, build-261126
 
 ## License
 

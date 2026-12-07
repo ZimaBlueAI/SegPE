@@ -5,7 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+mod aliases;
+mod background;
+mod calibration;
 mod inspect;
+mod quality;
+mod substitutions;
 pub use inspect::run as inspect;
 
 #[derive(Parser)]
@@ -29,6 +34,39 @@ struct Args {
     /// Total substitutions allowed across required segments.
     #[arg(long, default_value_t = 0)]
     errors: usize,
+    /// TSV of recurrent one-base observations learned from labelled R1 controls.
+    /// Default to exact lookup. Use --errors 1 with --quality-odds for quality-based rescue.
+    #[arg(long, requires_all = ["samples","alias_cohort"], conflicts_with_all = ["indels","quality_model","local_radius"])]
+    barcode_aliases: Option<PathBuf>,
+    /// Accept learned aliases exactly; restrict quality-based correction to the original barcodes.
+    #[arg(long, requires_all = ["barcode_aliases", "quality_odds"])]
+    canonical_only_correction: bool,
+    /// Known and negative observation counts from learn_barcode_background.py.
+    #[arg(long, requires="barcode_aliases", conflicts_with_all=["quality_odds","canonical_only_correction"])]
+    barcode_background: Option<PathBuf>,
+    /// Minimum estimated sample probability under the labelled background model (default 0.9).
+    #[arg(long, requires="barcode_background")]
+    min_posterior: Option<f64>,
+    /// Expected library protocol / sequencer / chemistry group for barcode aliases.
+    #[arg(long, requires = "barcode_aliases")]
+    alias_cohort: Option<String>,
+    /// Correct one substitution only for R1 prefix barcodes at least three
+    /// bases from every other sample. Requires --errors 1 and A/C/G/T prefixes.
+    #[arg(long, conflicts_with = "indels")]
+    local_radius: bool,
+    /// Re-evaluate non-exact substitution matches using Phred likelihoods.
+    /// Minimum likelihood ratio over the unknown background and competing sample (>1).
+    #[arg(long, requires = "samples")]
+    quality_odds: Option<f64>,
+    /// Minimum likelihood ratio against a barcode one substitution from the winner.
+    #[arg(long, requires = "quality_odds")]
+    neighbor_odds: Option<f64>,
+    /// TSV exported by learn_panel.py export from independently labelled controls.
+    #[arg(long, requires_all = ["quality_odds", "quality_cohort"])]
+    quality_model: Option<PathBuf>,
+    /// Expected library protocol / sequencer / chemistry group of the model.
+    #[arg(long, requires = "quality_model")]
+    quality_cohort: Option<String>,
     /// Count insertions and deletions as edits; tied trim boundaries are ambiguous.
     #[arg(long)]
     indels: bool,
@@ -151,7 +189,11 @@ struct Sample {
 /// Fixed-length literal 5' panels can resolve canonical observations in one lookup.
 struct ExactPrefix<'a> {
     width: usize,
-    entries: HashMap<&'a [u8], (usize, bool)>,
+    entries: PrefixEntries<'a>,
+}
+enum PrefixEntries<'a> {
+    Packed(Vec<u32>),
+    Sparse(HashMap<&'a [u8], (usize, bool)>),
 }
 impl<'a> ExactPrefix<'a> {
     fn build(table: &'a [Sample]) -> Option<Self> {
@@ -170,7 +212,33 @@ impl<'a> ExactPrefix<'a> {
             let e = entries.entry(&s.parts[0]).or_insert((i, false));
             e.1 |= table[e.0].name != s.name;
         }
+        let entries = if width <= 8 && table.len() <= (u32::MAX >> 1) as usize {
+            // At most 256 KiB. Zero marks a miss, bit zero marks a tied label.
+            let mut slots = vec![0; 1 << (2 * width)];
+            for (seq, (i, tied)) in entries {
+                let key = substitutions::pack(seq).expect("validated canonical reference");
+                slots[key as usize] = ((i as u32 + 1) << 1) | u32::from(tied);
+            }
+            PrefixEntries::Packed(slots)
+        } else {
+            PrefixEntries::Sparse(entries)
+        };
         Some(Self { width, entries })
+    }
+
+    /// Outer None denotes an incomplete or noncanonical observation.
+    fn lookup(&self, read: &[u8]) -> Option<Option<(usize, bool)>> {
+        let seq = read.get(..self.width)?;
+        match &self.entries {
+            PrefixEntries::Packed(slots) => {
+                let value = slots[substitutions::pack(seq)? as usize];
+                Some((value != 0).then(|| (((value >> 1) - 1) as usize, value & 1 != 0)))
+            }
+            PrefixEntries::Sparse(entries) => seq
+                .iter()
+                .all(|m| m.is_power_of_two())
+                .then(|| entries.get(seq).copied()),
+        }
     }
 }
 fn samples(file: &Path, streams: &[Stream]) -> io::Result<Vec<Sample>> {
@@ -476,6 +544,43 @@ fn flush_chunk(stage: &Path, label: &str, mate: usize, buffer: &mut Vec<u8>) -> 
     Ok(())
 }
 
+/// Each entry owns one destination. Join all writes before reusing a buffer
+/// or publishing the staging directory, preserving per-file record order.
+fn flush_outputs(
+    stage: &Path,
+    buffers: &mut HashMap<(&str, usize), Vec<u8>>,
+    buffered: usize,
+) -> io::Result<()> {
+    if buffers.len() < 4 || buffered < 256 * 1024 {
+        for ((label, mate), mut buf) in buffers.drain() {
+            flush_chunk(stage, label, mate, &mut buf)?;
+        }
+        return Ok(());
+    }
+    let mut pending: Vec<_> = buffers.drain().filter(|(_, b)| !b.is_empty()).collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = pending.len().div_ceil(4);
+    std::thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for group in pending.chunks_mut(batch) {
+            writers.push(scope.spawn(move || -> io::Result<()> {
+                for ((label, mate), buf) in group {
+                    flush_chunk(stage, label, *mate, buf)?;
+                }
+                Ok(())
+            }));
+        }
+        for writer in writers {
+            writer
+                .join()
+                .map_err(|_| io::Error::other("layout writer panicked"))??;
+        }
+        Ok(())
+    })
+}
+
 pub fn run() -> io::Result<()> {
     let a = Args::parse_from(std::env::args_os().skip(1));
     if a.indels && a.errors > 32 {
@@ -489,12 +594,57 @@ pub fn run() -> io::Result<()> {
         return Err(bad("invalid QC threshold"));
     }
     let streams = inputs(&a.inputs, true)?;
-    let table = a
+    let mut table = a
         .samples
         .as_ref()
         .map(|file| samples(file, &streams))
         .transpose()?
         .unwrap_or_default();
+    let canonical_count = table.len();
+    if a.canonical_only_correction && a.errors != 1 {
+        return Err(bad("--canonical-only-correction requires --errors 1"));
+    }
+    if let Some((path, cohort)) = a.barcode_aliases.as_deref().zip(a.alias_cohort.as_deref()) {
+        if a.errors > 1 || (a.errors == 1 && a.quality_odds.is_none() && a.barcode_background.is_none()) {
+            return Err(bad(
+                "--barcode-aliases supports exact lookup or --errors 1 with --quality-odds",
+            ));
+        }
+        aliases::load(path, cohort, &mut table, &streams)?;
+    }
+    let background = if let Some(path) = &a.barcode_background {
+        if a.errors != 1 { return Err(bad("--barcode-background requires --errors 1")); }
+        Some(background::Model::load(path, a.alias_cohort.as_deref().unwrap(), &table,
+            a.min_posterior.unwrap_or(0.9))?)
+    } else { None };
+    let quality = a
+        .quality_odds
+        .map(|odds| {
+            quality::Model::new(
+                &table,
+                &streams,
+                odds,
+                a.neighbor_odds,
+                a.quality_model.as_deref().zip(a.quality_cohort.as_deref()),
+            )
+        })
+        .transpose()?;
+    let exact = ExactPrefix::build(&table);
+    let correction_rows = if a.canonical_only_correction { canonical_count } else { table.len() };
+    let mut substitutions = exact.as_ref().and_then(|ix| {
+        if a.errors == 1 && !a.indels && background.is_none() {
+            substitutions::Index::build(ix.width, &table[..correction_rows])
+        } else {
+            None
+        }
+    });
+    if a.local_radius {
+        substitutions.as_mut().ok_or_else(|| bad(
+            "--local-radius needs --errors 1 and an indexable fixed A/C/G/T R1-prefix panel (2–32 bases, up to 262144 one-edit entries)"
+        ))?.retain_isolated(&table);
+    }
+    let approximate = a.errors != 0
+        && !(a.local_radius && substitutions.as_ref().is_some_and(|ix| ix.is_empty()));
     if a.outdir.exists() {
         return Err(bad("output directory already exists"));
     }
@@ -511,18 +661,21 @@ pub fn run() -> io::Result<()> {
             )
         })
         .collect();
-    let exact = ExactPrefix::build(&table);
     let mut raw = Read::default();
     let mut plus = Vec::new();
     let mut key = Vec::new();
     let mut reads: [Read; 4] = Default::default();
-    let mut counts = BTreeMap::<String, u64>::new();
+    let mut counts = BTreeMap::<&str, u64>::new();
     let mut buffers = HashMap::<(&str, usize), Vec<u8>>::new();
     let mut buffered = 0usize;
+    // Let multiple samples accumulate into the parallel flush. Bound the
+    // working set separately for a single dominant sample and for all files.
+    let chunk_size = 4 * 1024 * 1024;
     let widths: [usize; 6] =
         std::array::from_fn(|i| table.iter().map(|s| s.parts[i].len()).max().unwrap_or(0));
     let mut decisions = HashMap::<Vec<u8>, (Option<usize>, [usize; 4], bool)>::new();
     let mut signature = Vec::new();
+    let mut nearest = Vec::new();
     let (mut hits, mut misses) = (0u64, 0u64);
     loop {
         let mut seen = [false; 4];
@@ -531,6 +684,23 @@ pub fn run() -> io::Result<()> {
         for (j, (r, s)) in readers.iter_mut().zip(&streams).enumerate() {
             if !record(r.as_mut(), &mut raw, &mut plus)? {
                 ended += 1;
+                continue;
+            }
+            if streams.len() == 1 {
+                // An R1-only stream has no other round or mate to reconcile.
+                if s.reverse {
+                    raw.seq.reverse();
+                    raw.qual.reverse();
+                }
+                for base in &mut raw.seq {
+                    let mask = s.alphabet[base.to_ascii_uppercase() as usize];
+                    if mask == 0 {
+                        return Err(bad(format!("unmapped FASTQ symbol {}", char::from(*base))));
+                    }
+                    *base = mask;
+                }
+                std::mem::swap(&mut raw, &mut reads[0]);
+                seen[0] = true;
                 continue;
             }
             if j == 0 {
@@ -559,32 +729,37 @@ pub fn run() -> io::Result<()> {
         let mut chosen: Option<&Sample> = None;
         let mut boundaries = [0; 4];
         let mut tie = false;
-        let literal = exact.as_ref().and_then(|ix| {
-            let seq = reads[0].seq.get(..ix.width)?;
-            seq.iter()
-                .all(|m| m.is_power_of_two())
-                .then(|| ix.entries.get(seq).copied())
-        });
-        if let Some(Some((i, ambiguous))) = literal.filter(|_| !conflict) {
+        let literal = exact.as_ref().and_then(|ix| ix.lookup(&reads[0].seq));
+        if let Some(model) = &background {
+            if !conflict {
+                if let Some(i) = model.classify(&reads[0].seq, &reads[0].qual) {
+                    chosen = Some(&table[i]);
+                    boundaries[0] = table[i].parts[0].len();
+                }
+            }
+        } else if let Some(Some((i, ambiguous))) = literal.filter(|_| !conflict) {
             chosen = Some(&table[i]);
             tie = ambiguous;
             boundaries[0] = table[i].parts[0].len();
-        } else if !conflict && (literal.is_none() || a.errors != 0) {
+        } else if !conflict
+            && (literal.is_none() && !a.local_radius && a.barcode_aliases.is_none()
+                || literal.is_some() && approximate)
+        {
             let cacheable = a.online_cache > 0 && !table.is_empty();
             if cacheable {
                 signature.clear();
                 for (i, &w) in widths.iter().enumerate().filter(|(_, w)| **w > 0) {
-                    let seq = &reads[[0, 0, 1, 1, 2, 3][i]].seq;
+                    let rd = &reads[[0, 0, 1, 1, 2, 3][i]];
+                    let seq = &rd.seq;
                     let span = w.saturating_add(if a.indels { a.errors } else { 0 });
                     // Length also determines whether opposite-end windows overlap.
                     signature.extend_from_slice(&seq.len().to_le_bytes());
                     let n = seq.len().min(span);
-                    let slice = if i == 1 || i == 3 {
-                        &seq[seq.len() - n..]
-                    } else {
-                        &seq[..n]
-                    };
-                    signature.extend_from_slice(slice);
+                    let start = if i == 1 || i == 3 { seq.len() - n } else { 0 };
+                    signature.extend_from_slice(&seq[start..start + n]);
+                    if quality.is_some() {
+                        signature.extend_from_slice(&rd.qual[start..start + n]);
+                    }
                 }
             }
             if let Some(&(index, trim, ambiguous)) =
@@ -596,9 +771,21 @@ pub fn run() -> io::Result<()> {
                 tie = ambiguous;
             } else {
                 let mut index = None;
-                for (i, s) in table.iter().enumerate() {
-                    if let Some((d, trim, uncertain)) = alignment(s, &reads, best, a.indels) {
+                nearest.clear();
+                let shortlist = substitutions
+                    .as_ref()
+                    .and_then(|ix| ix.lookup(&reads[0].seq));
+                for row in 0..shortlist.map_or(correction_rows, |rows| rows.len()) {
+                    let i = shortlist.map_or(row, |rows| rows[row].1);
+                    let s = &table[i];
+                    let candidate = if shortlist.is_some() {
+                        Some((1, [s.parts[0].len(), 0, 0, 0], false))
+                    } else {
+                        alignment(s, &reads, best, a.indels)
+                    };
+                    if let Some((d, trim, uncertain)) = candidate {
                         if chosen.is_none() || d < best {
+                            nearest.clear();
                             chosen = Some(s);
                             index = Some(i);
                             best = d;
@@ -606,6 +793,22 @@ pub fn run() -> io::Result<()> {
                             tie = uncertain;
                         } else if let Some(old) = chosen {
                             tie |= uncertain || old.name != s.name || boundaries != trim;
+                        }
+                        if quality.is_some() && d > 0 {
+                            nearest.push((i, trim, uncertain));
+                        }
+                    }
+                }
+                if best > 0 && index.is_some() {
+                    if let Some(model) = &quality {
+                        if let Some(result) =
+                            model.classify(&table, &reads, &nearest, best, a.indels)
+                        {
+                            index = result.index;
+                            chosen = index.map(|i| &table[i]);
+                            tie = result.tie;
+                            boundaries = chosen
+                                .map_or([0; 4], |s| std::array::from_fn(|i| s.parts[i].len()));
                         }
                     }
                 }
@@ -662,7 +865,7 @@ pub fn run() -> io::Result<()> {
                 label = "lowcomplexity"
             }
         }
-        *counts.entry(label.to_owned()).or_default() += 1;
+        *counts.entry(label).or_default() += 1;
         if a.discard_failed && (poor || simple) && !conflict {
             continue;
         }
@@ -683,7 +886,7 @@ pub fn run() -> io::Result<()> {
                 w.extend_from_slice(&rd.qual[l..r]);
                 w.push(b'\n');
                 buffered += w.len() - before;
-                if w.len() >= 64 * 1024 {
+                if w.len() >= chunk_size {
                     buffered -= w.len();
                     flush_chunk(&stage, label, i, w)?;
                     *w = Vec::new();
@@ -691,20 +894,17 @@ pub fn run() -> io::Result<()> {
             }
         }
         if buffered >= 16 * 1024 * 1024 {
-            for ((label, i), mut buf) in buffers.drain() {
-                flush_chunk(&stage, label, i, &mut buf)?;
-            }
+            flush_outputs(&stage, &mut buffers, buffered)?;
             buffered = 0;
         }
     }
-    for ((label, i), mut buf) in buffers {
-        flush_chunk(&stage, label, i, &mut buf)?;
-    }
-    let mut summary = File::create(stage.join("counts.tsv"))?;
+    flush_outputs(&stage, &mut buffers, buffered)?;
+    let mut summary = io::BufWriter::new(File::create(stage.join("counts.tsv"))?);
     writeln!(summary, "sample_or_status\ttemplates")?;
     for (name, count) in counts {
         writeln!(summary, "{name}\t{count}")?;
     }
+    summary.flush()?;
     drop(summary);
     if a.online_cache > 0 {
         fs::write(
