@@ -8,9 +8,20 @@ use std::path::{Path, PathBuf};
 mod aliases;
 mod background;
 mod calibration;
+mod fingerprint;
+mod confirm;
+mod dual_index;
 mod inspect;
+mod pooled;
 mod quality;
+mod r1_profile;
+mod paired_profile;
+mod r2_masks;
+mod paired_odds;
+mod prefix_deletion;
+mod review;
 mod substitutions;
+mod udi_rescue;
 pub use inspect::run as inspect;
 
 #[derive(Parser)]
@@ -31,9 +42,52 @@ struct Args {
     /// New output directory, published after all streams pass synchronization checks.
     #[arg(short, long)]
     outdir: PathBuf,
+    /// Keep matched inline barcodes in R1/R2 output while applying QC to the payload.
+    /// Cannot be combined with terminal quality trimming.
+    #[arg(long, requires = "samples", conflicts_with = "trim_q")]
+    keep_inline_barcodes: bool,
+    /// Extract this many UMI bases from the assigned R1 payload prefix, before QC.
+    /// Write per-template sequence and Phred+33 quality to umi.tsv.
+    #[arg(long, requires = "samples")]
+    r1_umi_length: Option<std::num::NonZeroUsize>,
     /// Total substitutions allowed across required segments.
     #[arg(long, default_value_t = 0)]
     errors: usize,
+    /// For a validated burst-error protocol, require all substitutions in one
+    /// barcode segment to fit in this many consecutive cycles.
+    #[arg(long, requires = "samples", conflicts_with_all = ["indels", "barcode_aliases", "udi_max_mismatch_q", "quality_odds"])]
+    substitution_window: Option<std::num::NonZeroUsize>,
+    /// Fixed paired 5' barcodes: require exact R1 and unique R2 compatibility with
+    /// an independently validated set of substitution masks (one 0/1 string per
+    /// line, 1 = mismatch at that cycle; include the all-zero exact mask).
+    #[arg(long, requires = "samples", conflicts_with_all = ["errors", "substitution_window", "indels", "barcode_aliases", "quality_odds", "udi_max_mismatch_q", "local_radius", "online_cache"])]
+    r2_substitution_masks: Option<PathBuf>,
+    /// Also reject a compatible R2 that the panel registers only against another R1.
+    #[arg(long, requires="r2_substitution_masks")]
+    r2_mask_reject_unused: bool,
+    /// Minimum joint likelihood odds against competing samples and alternative
+    /// barcode pairs. For two fixed literal R1/R2 prefixes with calibrated Phred.
+    #[arg(long, requires = "samples", conflicts_with_all = ["paired_error_profiles", "errors", "indels", "substitution_window", "r2_substitution_masks", "udi_max_mismatch_q", "barcode_aliases", "quality_odds", "local_radius", "online_cache"])]
+    paired_index_odds: Option<f64>,
+    /// Use a substitution and background profile fitted on independent paired controls.
+    #[arg(long, requires = "paired_index_odds")]
+    paired_odds_profile: Option<PathBuf>,
+    /// Allow an intact R1 barcode or one reproducible deletion at START:LENGTH
+    /// (one-based reference coordinates), or supply a control TSV of reference and
+    /// observed barcode sequences with independently known boundaries. Conflicting trim boundaries
+    /// are ambiguous unless --boundary-quality-gap distinguishes them.
+    #[arg(long, requires = "samples", conflicts_with_all = ["errors", "indels", "paired_error_profiles", "r1_error_profile", "paired_index_odds", "r2_substitution_masks", "quality_odds", "local_radius", "barcode_aliases", "online_cache", "substitution_window", "udi_max_mismatch_q"])]
+    r1_barcode_deletion: Option<String>,
+    /// For unique dual indexes, rescue one literal substitution per index only when
+    /// its Phred is at most Q and both indexes identify the same sample row.
+    #[arg(long, requires = "samples", conflicts_with_all = ["indels", "quality_odds", "local_radius", "barcode_aliases", "online_cache"])]
+    udi_max_mismatch_q: Option<u8>,
+    /// Optional forward R1 two-SNP fingerprint for checking corrected UDI assignments.
+    #[arg(long, requires = "udi_max_mismatch_q")]
+    r1_fingerprint: Option<PathBuf>,
+    /// Require two compatible high-quality SNPs when both UDI ends need correction.
+    #[arg(long, requires = "r1_fingerprint")]
+    confirm_double_rescue: bool,
     /// TSV of recurrent one-base observations learned from labelled R1 controls.
     /// Default to exact lookup. Use --errors 1 with --quality-odds for quality-based rescue.
     #[arg(long, requires_all = ["samples","alias_cohort"], conflicts_with_all = ["indels","quality_model","local_radius"])]
@@ -44,9 +98,33 @@ struct Args {
     /// Known and negative observation counts from learn_barcode_background.py.
     #[arg(long, requires="barcode_aliases", conflicts_with_all=["quality_odds","canonical_only_correction"])]
     barcode_background: Option<PathBuf>,
+    /// Optional compiled neural review table for eight-base R1 barcodes.
+    #[arg(long, requires="barcode_background", conflicts_with="confirm_index")]
+    r1_review: Option<PathBuf>,
+    /// Write the read names and decisions for prefixes sent for review.
+    #[arg(long, requires="r1_review")]
+    review_audit: bool,
+    /// Score all eight-base references and pool by sample, with this prior fraction of uniform noise.
+    #[arg(long, requires="barcode_background", conflicts_with="r1_review")]
+    pooled_noise: Option<f64>,
+    /// Use a likelihood bound for early decisions at the calibrated threshold.
+    #[arg(long, requires="pooled_noise")]
+    pooled_bound: bool,
     /// Minimum estimated sample probability under the labelled background model (default 0.9).
     #[arg(long, requires="barcode_background")]
     min_posterior: Option<f64>,
+    /// Independent controls: label, R1 barcode, Phred+33 qualities, optional oriented confirmation barcode (TSV).
+    #[arg(long, requires_all=["barcode_background","target_far"], conflicts_with="min_posterior")]
+    negative_controls: Option<PathBuf>,
+    /// Target unknown false acceptance rate calibrated at one-sided 95% confidence.
+    #[arg(long, requires="negative_controls")]
+    target_far: Option<f64>,
+    /// Confirm the R1 sample by an exact, independent I1 or I2 barcode prefix.
+    #[arg(long, requires="barcode_background")]
+    confirm_index: Option<PathBuf>,
+    /// Allow one substitution in a confirmation index set with minimum distance three.
+    #[arg(long, requires="confirm_index")]
+    confirm_one_substitution: bool,
     /// Expected library protocol / sequencer / chemistry group for barcode aliases.
     #[arg(long, requires = "barcode_aliases")]
     alias_cohort: Option<String>,
@@ -58,18 +136,39 @@ struct Args {
     /// Minimum likelihood ratio over the unknown background and competing sample (>1).
     #[arg(long, requires = "samples")]
     quality_odds: Option<f64>,
+    /// Score all distinct 8-base R1 sample barcodes against uniform background with a labelled Phred error profile.
+    #[arg(long, requires_all = ["quality_odds", "r1_profile_cohort"], conflicts_with_all = ["errors", "r2_substitution_masks", "substitution_window", "quality_model", "neighbor_odds", "barcode_aliases", "udi_max_mismatch_q", "local_radius", "indels", "online_cache"])]
+    r1_error_profile: Option<PathBuf>,
+    /// Expected library/sequencer cohort for the R1 Phred error profile.
+    #[arg(long, requires = "r1_error_profile")]
+    r1_profile_cohort: Option<String>,
+    /// Minimum winner/runner-up ratio for exhaustive R1 likelihoods (default: --quality-odds).
+    #[arg(long, requires = "r1_error_profile")]
+    r1_runner_odds: Option<f64>,
+    /// Quality profiles from labelled R1 and R2 controls for paired 8-base prefixes.
+    #[arg(long, num_args=2, requires_all=["samples", "paired_profile_cohort", "paired_background_ratio"], conflicts_with_all=["errors","indels","quality_odds","r2_substitution_masks","barcode_aliases","udi_max_mismatch_q","substitution_window","local_radius","online_cache"])]
+    paired_error_profiles: Vec<PathBuf>,
+    #[arg(long, requires="paired_error_profiles")]
+    paired_profile_cohort: Option<String>,
+    /// Minimum likelihood ratio of the winning pair to the strongest background explanation.
+    #[arg(long, requires="paired_error_profiles")]
+    paired_background_ratio: Option<f64>,
     /// Minimum likelihood ratio against a barcode one substitution from the winner.
     #[arg(long, requires = "quality_odds")]
     neighbor_odds: Option<f64>,
-    /// TSV exported by learn_panel.py export from independently labelled controls.
+    /// Calibration TSV from labelled controls. Repeat for different barcode segments.
     #[arg(long, requires_all = ["quality_odds", "quality_cohort"])]
-    quality_model: Option<PathBuf>,
+    quality_model: Vec<PathBuf>,
     /// Expected library protocol / sequencer / chemistry group of the model.
     #[arg(long, requires = "quality_model")]
     quality_cohort: Option<String>,
     /// Count insertions and deletions as edits; tied trim boundaries are ambiguous.
     #[arg(long)]
     indels: bool,
+    /// Require a unique Phred increase between each inline barcode and its
+    /// insert, supported by the next four insert bases (protocol-specific).
+    #[arg(long, requires = "samples", conflicts_with_all = ["online_cache", "quality_odds"], value_parser = clap::value_parser!(u8).range(1..=93))]
+    boundary_quality_gap: Option<u8>,
     /// Trim terminal payload bases with Phred below this value.
     #[arg(long, default_value_t = 0)]
     trim_q: u8,
@@ -409,6 +508,34 @@ fn entropy(seq: &[u8]) -> f64 {
     entropy_of(seq.iter().copied(), seq.len())
 }
 
+fn read_id_fingerprint(bytes: &[u8]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+// Called only after the normal scorer has validated the segment lengths and
+// observed symbols. Positions do not run across two physically separate ends.
+fn within_substitution_window(sample: &Sample, reads: &[Read; 4], width: usize) -> bool {
+    let mut first = None;
+    for (part, reference) in sample.parts.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+        let seq = &reads[[0,0,1,1,2,3][part]].seq;
+        let start = if part == 1 || part == 3 { seq.len()-reference.len() } else { 0 };
+        for (pos, (&r,&observed)) in reference.iter().zip(&seq[start..]).enumerate() {
+            if r & observed == 0 {
+                let (first_part,first_pos) = *first.get_or_insert((part,pos));
+                if part != first_part || pos-first_pos >= width { return false; }
+            }
+        }
+    }
+    true
+}
+
 // Compare IUPAC sets directly. Scores are capped outside the edit band.
 fn edit(p: &[u8], q: &[u8], k: usize) -> Option<usize> {
     if p.len().abs_diff(q.len()) > k {
@@ -446,8 +573,9 @@ fn alignment(
     reads: &[Read; 4],
     k: usize,
     indels: bool,
+    fixed_trim: Option<[usize; 4]>,
 ) -> Option<(usize, [usize; 4], bool)> {
-    if !indels || k == 0 {
+    if !indels || (k == 0 && fixed_trim.is_none()) {
         return score(s, reads, k).map(|d| (d, std::array::from_fn(|i| s.parts[i].len()), false));
     }
     let mut trim = [0; 4];
@@ -461,6 +589,8 @@ fn alignment(
         let mut tie = false;
         let lengths = if i >= 4 {
             seq.len()..=seq.len()
+        } else if let Some(ends) = fixed_trim {
+            ends[i]..=ends[i]
         } else {
             p.len().saturating_sub(budget).max(1)..=(p.len() + budget).min(seq.len())
         };
@@ -498,6 +628,61 @@ fn alignment(
         return None;
     }
     Some((total, trim, tied))
+}
+
+/// Scan from the sequenced end toward the insert. Uniform quality does not
+/// specify a boundary. An independently established protocol contrast is required.
+fn quality_boundary(qual: &[u8], reverse: bool, width: usize, budget: usize, gap: u8) -> Option<usize> {
+    const FLANK: usize = 4;
+    let last = qual.len().checked_sub(FLANK)?.min(width.saturating_add(budget));
+    let at = |i: usize| if reverse { qual[qual.len() - 1 - i] } else { qual[i] };
+    let first = width.saturating_sub(budget).max(1);
+    let mut boundary = None;
+    for n in first..=last {
+        let barcode_max = (0..n).map(at).max()?;
+        let payload_min = (n..n+FLANK).map(at).min()?;
+        if payload_min.saturating_sub(barcode_max) >= gap {
+            if boundary.is_some() { return None; }
+            boundary = Some(n);
+        }
+    }
+    boundary
+}
+
+#[cfg(test)]
+mod quality_boundary_tests {
+    use super::quality_boundary;
+    #[test]
+    fn burst_window_is_local_to_one_sequenced_segment() {
+        let mut s = super::Sample { name: "A".to_string(), parts: Default::default() };
+        s.parts[0]=vec![1;5]; s.parts[2]=vec![2;3];
+        let mut reads: [super::Read;4]=Default::default();
+        reads[0].seq=vec![1,2,1,2,1]; reads[1].seq=vec![2;3];
+        assert!(super::within_substitution_window(&s,&reads,3));
+        assert!(!super::within_substitution_window(&s,&reads,2));
+        reads[1].seq[0]=1;
+        assert!(!super::within_substitution_window(&s,&reads,10));
+    }
+    #[test]
+    fn read_id_fingerprint_distinguishes_distinct_ids() {
+        assert_eq!(
+            super::read_id_fingerprint(b"@READ_1"),
+            super::read_id_fingerprint(b"@READ_1")
+        );
+        assert_ne!(
+            super::read_id_fingerprint(b"@READ_1"),
+            super::read_id_fingerprint(b"@READ_2")
+        );
+    }
+    #[test]
+    fn uses_the_observed_transition_on_either_end() {
+        assert_eq!(quality_boundary(b"555555IIIIII", false, 8, 2, 10), Some(6));
+        assert_eq!(quality_boundary(b"IIIIII555555", true, 8, 2, 10), Some(6));
+        assert_eq!(quality_boundary(b"5555555555IIIIII", false, 8, 2, 10), Some(10));
+        assert_eq!(quality_boundary(b"IIIIIIIIIIII", false, 8, 2, 10), None);
+        assert_eq!(quality_boundary(b"555555II", false, 8, 2, 10), None);
+        assert_eq!(quality_boundary(b"!!!!!!5555IIIIII", false, 8, 2, 10), None);
+    }
 }
 pub fn base_entropy(seq: &[u8]) -> f64 {
     entropy_of(seq.iter().map(|b| mask(*b)), seq.len())
@@ -612,24 +797,77 @@ pub fn run() -> io::Result<()> {
         }
         aliases::load(path, cohort, &mut table, &streams)?;
     }
-    let background = if let Some(path) = &a.barcode_background {
+    let r2_masks = a.r2_substitution_masks.as_deref()
+        .map(|path| r2_masks::Index::build(&table, &fs::read_to_string(path)?, a.r2_mask_reject_unused))
+        .transpose()?;
+    let mut paired_odds = a.paired_index_odds
+        .map(|minimum| paired_odds::Model::build(&table, minimum, a.paired_odds_profile.as_deref()))
+        .transpose()?;
+    let deletion = a.r1_barcode_deletion.as_deref()
+        .map(|region| prefix_deletion::Index::build(&table, region))
+        .transpose()?;
+    let r1_profile = a.r1_error_profile.as_deref().map(|path| {
+        let odds = a.quality_odds.unwrap();
+        r1_profile::Panel::build(&table, &streams, &fs::read_to_string(path)?,
+            a.r1_profile_cohort.as_deref().unwrap(), odds, a.r1_runner_odds.unwrap_or(odds))
+    }).transpose()?;
+    let mut paired_profile = if let [r1,r2] = a.paired_error_profiles.as_slice() {
+        Some(paired_profile::Panel::build(&table, &streams,
+            [&fs::read_to_string(r1)?, &fs::read_to_string(r2)?],
+            a.paired_profile_cohort.as_deref().unwrap(), a.paired_background_ratio.unwrap())?)
+    } else { None };
+    let mut background = if let Some(path) = &a.barcode_background {
         if a.errors != 1 { return Err(bad("--barcode-background requires --errors 1")); }
         Some(background::Model::load(path, a.alias_cohort.as_deref().unwrap(), &table,
-            a.min_posterior.unwrap_or(0.9))?)
+            a.min_posterior.unwrap_or(0.9), a.pooled_noise, a.pooled_bound)?)
     } else { None };
+    let confirm = a.confirm_index.as_deref().map(|p| confirm::Index::load(p, &table, &streams, a.confirm_one_substitution)).transpose()?;
+    let reviewer = a.r1_review.as_deref().map(|path| review::Reviewer::load(path,
+        a.alias_cohort.as_deref().unwrap(), &table, canonical_count)).transpose()?;
+    if reviewer.is_some() && a.negative_controls.is_none() && a.min_posterior.is_none() {
+        return Err(bad("specify negative controls or an independently calibrated --min-posterior for review"));
+    }
+    let calibration = match (&mut background, &a.negative_controls, a.target_far) {
+        (Some(model), Some(file), Some(far)) => Some(model.calibrate(file, far, confirm.as_ref(), reviewer.as_ref())?),
+        _ => None,
+    };
     let quality = a
         .quality_odds
+        .filter(|_| r1_profile.is_none())
         .map(|odds| {
             quality::Model::new(
                 &table,
                 &streams,
                 odds,
                 a.neighbor_odds,
-                a.quality_model.as_deref().zip(a.quality_cohort.as_deref()),
+                &a.quality_model,
+                a.quality_cohort.as_deref(),
             )
         })
         .transpose()?;
-    let exact = ExactPrefix::build(&table);
+    let fixed_widths = if a.boundary_quality_gap.is_some() && deletion.is_none() {
+        if !a.indels { return Err(bad("--boundary-quality-gap requires --indels or --r1-barcode-deletion")); }
+        let first = table.first().ok_or_else(|| bad("--boundary-quality-gap requires a sample sheet"))?;
+        let widths: [usize; 4] = std::array::from_fn(|i| first.parts[i].len());
+        if widths == [0; 4] || a.errors == 0 || table.iter().any(|s|
+            (0..4).any(|i| s.parts[i].len() != widths[i])) {
+            return Err(bad("--boundary-quality-gap needs an inline fixed-width panel and a positive edit budget"));
+        }
+        Some(widths)
+    } else { None };
+    let exact = if deletion.is_none() && fixed_widths.is_none() && r1_profile.is_none() { ExactPrefix::build(&table) } else { None };
+    let fingerprint = a.r1_fingerprint.as_deref()
+        .map(|path| fingerprint::Panel::load(path, &table)).transpose()?;
+    let udi_rescue = a.udi_max_mismatch_q
+        .map(|max_q| udi_rescue::Panel::build(&table, a.errors, max_q))
+        .transpose()?;
+    // Quality scoring only changes non-exact matches. Resolve ordinary literal
+    // index pairs directly, and send misses to the existing candidate scorer.
+    let dual = if (a.errors == 0 || quality.is_some()) && !a.indels && a.online_cache == 0 {
+        dual_index::ExactPairs::build(&table)
+    } else {
+        None
+    };
     let correction_rows = if a.canonical_only_correction { canonical_count } else { table.len() };
     let mut substitutions = exact.as_ref().and_then(|ix| {
         if a.errors == 1 && !a.indels && background.is_none() {
@@ -652,6 +890,21 @@ pub fn run() -> io::Result<()> {
     partial.push(".partial");
     let stage = PathBuf::from(partial);
     fs::create_dir(&stage)?;
+    let mut umi_audit = if a.r1_umi_length.is_some() {
+        let mut out = io::BufWriter::new(File::create(stage.join("umi.tsv"))?);
+        writeln!(out, "template\tread_id\tsample\tstatus\tumi\tqual\toutput_label\temitted")?;
+        Some(out)
+    } else { None };
+    let mut ordinal = 0u64;
+    let mut review_counts = [0u64; 4];
+    let mut audit = if a.review_audit {
+        let mut f = io::BufWriter::new(File::create(stage.join("review-audit.tsv"))?);
+        writeln!(f,"read\tused_review_score\taccepted_sample")?;
+        Some(f)
+    } else { None };
+    if let Some(summary) = calibration {
+        fs::write(stage.join("far-calibration.tsv"), summary)?;
+    }
     let mut readers: Vec<_> = streams
         .iter()
         .map(|s| {
@@ -674,9 +927,11 @@ pub fn run() -> io::Result<()> {
     let widths: [usize; 6] =
         std::array::from_fn(|i| table.iter().map(|s| s.parts[i].len()).max().unwrap_or(0));
     let mut decisions = HashMap::<Vec<u8>, (Option<usize>, [usize; 4], bool)>::new();
+    let mut seen_ids = std::collections::HashSet::<u128>::new();
     let mut signature = Vec::new();
     let mut nearest = Vec::new();
     let (mut hits, mut misses) = (0u64, 0u64);
+    let burst_event = a.substitution_window.is_some() && quality.is_none();
     loop {
         let mut seen = [false; 4];
         let mut ended = 0;
@@ -725,23 +980,112 @@ pub fn run() -> io::Result<()> {
         if ended != 0 {
             return Err(bad("stream lengths differ"));
         }
-        let mut best = a.errors;
+        let read_id = if streams.len() == 1 {
+            id(&reads[0].name)
+        } else {
+            &key
+        };
+        if !seen_ids.insert(read_id_fingerprint(read_id)) {
+            return Err(bad(format!(
+                "duplicate read ID at {}",
+                String::from_utf8_lossy(read_id)
+            )));
+        }
+        ordinal += 1;
+        let mut best = if burst_event {
+            usize::from(a.errors > 0)
+        } else {
+            a.errors
+        };
         let mut chosen: Option<&Sample> = None;
         let mut boundaries = [0; 4];
         let mut tie = false;
-        let literal = exact.as_ref().and_then(|ix| ix.lookup(&reads[0].seq));
-        if let Some(model) = &background {
+        let fixed_trim = fixed_widths.zip(a.boundary_quality_gap).and_then(|(widths,gap)| {
+            let mut trim = [0; 4];
+            for (i,&w) in widths.iter().enumerate() {
+                if w != 0 {
+                    trim[i] = quality_boundary(&reads[i/2].qual, i%2 == 1, w, a.errors, gap)?;
+                }
+            }
+            Some(trim)
+        });
+        let literal = exact.as_ref().and_then(|ix| ix.lookup(&reads[0].seq))
+            .or_else(|| dual.as_ref()?.lookup(&reads[2].seq, &reads[3].seq));
+        if let Some(model) = &deletion {
             if !conflict {
-                if let Some(i) = model.classify(&reads[0].seq, &reads[0].qual) {
+                if let Some((row, width, ambiguous)) = model.call(&reads[0], a.boundary_quality_gap) {
+                    chosen = Some(&table[row]);
+                    tie = ambiguous;
+                    boundaries[0] = width;
+                }
+            }
+        } else if let Some(model) = &mut paired_odds {
+            if !conflict {
+                if let Some(row) = model.call(&reads[0], &reads[1]) {
+                    chosen = Some(&table[row]);
+                    boundaries = [table[row].parts[0].len(), 0, table[row].parts[2].len(), 0];
+                }
+            }
+        } else if let Some(model) = &mut paired_profile {
+            if !conflict {
+                if let Some((row, ambiguous)) = model.classify(&reads) {
+                    chosen = Some(&table[row]);
+                    tie = ambiguous;
+                    boundaries = [8, 0, 8, 0];
+                }
+            }
+        } else if let Some(model) = &r2_masks {
+            if !conflict {
+                if let Some((row, ambiguous)) = model.lookup(&reads[0].seq, &reads[1].seq) {
+                    chosen = Some(&table[row]);
+                    tie = ambiguous;
+                    boundaries = [table[row].parts[0].len(), 0, table[row].parts[2].len(), 0];
+                }
+            }
+        } else if let Some(model) = &r1_profile {
+            if !conflict {
+                chosen = model.classify(&reads[0].seq, &reads[0].qual).map(|i| &table[i]);
+                if chosen.is_some() { boundaries[0] = 8; }
+            }
+        } else if let Some(model) = &background {
+            if reviewer.is_some() { review_counts[0] += 1; }
+            if !conflict {
+                let accepted = if let Some(r) = &reviewer {
+                    let (call, reviewed, promoted) = model.reviewed(&reads[0].seq, &reads[0].qual, r);
+                    review_counts[1] += u64::from(reviewed);
+                    review_counts[2] += u64::from(promoted);
+                    review_counts[3] += u64::from(promoted && call.is_some());
+                    if reviewed {
+                        if let Some(f) = &mut audit {
+                            writeln!(f,"{}\t{}\t{}", String::from_utf8_lossy(&reads[0].name),
+                                promoted, call.map_or(".", |i| table[i].name.as_str()))?;
+                        }
+                    }
+                    call
+                } else { model.classify(&reads[0].seq, &reads[0].qual) };
+                if let Some(i) = accepted
+                    .filter(|&i| confirm.as_ref().is_none_or(|idx| idx.agrees(i, &reads))) {
                     chosen = Some(&table[i]);
                     boundaries[0] = table[i].parts[0].len();
                 }
+            }
+        } else if let Some(panel) = &udi_rescue {
+            if !conflict {
+                chosen = panel.lookup(&reads[2], &reads[3]).filter(|&row| {
+                    fingerprint.as_ref().is_none_or(|fp| {
+                        match (table[row].parts[4] == reads[2].seq, table[row].parts[5] == reads[3].seq) {
+                            (true,true) => true,
+                            (false,false) if a.confirm_double_rescue => fp.matches(row, &reads[0]) == Some(2),
+                            _ => !fp.excludes(row, &reads[0]),
+                        }
+                    })
+                }).map(|row| &table[row]);
             }
         } else if let Some(Some((i, ambiguous))) = literal.filter(|_| !conflict) {
             chosen = Some(&table[i]);
             tie = ambiguous;
             boundaries[0] = table[i].parts[0].len();
-        } else if !conflict
+        } else if !conflict && (fixed_widths.is_none() || fixed_trim.is_some())
             && (literal.is_none() && !a.local_radius && a.barcode_aliases.is_none()
                 || literal.is_some() && approximate)
         {
@@ -778,17 +1122,21 @@ pub fn run() -> io::Result<()> {
                 for row in 0..shortlist.map_or(correction_rows, |rows| rows.len()) {
                     let i = shortlist.map_or(row, |rows| rows[row].1);
                     let s = &table[i];
+                    let limit = if burst_event && best > 0 { a.errors } else { best };
                     let candidate = if shortlist.is_some() {
                         Some((1, [s.parts[0].len(), 0, 0, 0], false))
                     } else {
-                        alignment(s, &reads, best, a.indels)
+                        alignment(s, &reads, limit, a.indels, fixed_trim)
                     };
+                    let candidate = candidate.filter(|&(d, _, _)| d < 2 ||
+                        a.substitution_window.is_none_or(|w| within_substitution_window(s, &reads, w.get())));
                     if let Some((d, trim, uncertain)) = candidate {
-                        if chosen.is_none() || d < best {
+                        let rank = if burst_event { usize::from(d > 0) } else { d };
+                        if chosen.is_none() || rank < best {
                             nearest.clear();
                             chosen = Some(s);
                             index = Some(i);
-                            best = d;
+                            best = rank;
                             boundaries = trim;
                             tie = uncertain;
                         } else if let Some(old) = chosen {
@@ -831,7 +1179,15 @@ pub fn run() -> io::Result<()> {
             chosen.map_or("unclassified", |s| &s.name)
         };
         let mut ranges = [(0, 0); 2];
-        let mut poor = false;
+        let assigned = chosen.filter(|_| !conflict && !tie);
+        // Only a unique assignment establishes where the R1 payload starts.
+        let umi = assigned.and(a.r1_umi_length).map(|len| {
+            let start = boundaries[0];
+            let available = reads[0].seq.len() - boundaries[1] - start;
+            (start, (len.get() <= available).then(|| start + len.get()))
+        });
+        let short_umi = matches!(umi, Some((_, None)));
+        let mut poor = short_umi;
         let mut simple = false;
         for i in 0..2 {
             if seen[i] {
@@ -840,6 +1196,13 @@ pub fn run() -> io::Result<()> {
                 if chosen.is_some() && !tie {
                     l = boundaries[2 * i];
                     r -= boundaries[2 * i + 1];
+                }
+                if short_umi {
+                    ranges[i] = (0, rd.seq.len());
+                    continue;
+                }
+                if i == 0 {
+                    if let Some((_, Some(end))) = umi { l = end; }
                 }
                 while l < r && rd.qual[l] - 33 < a.trim_q {
                     l += 1;
@@ -855,7 +1218,11 @@ pub fn run() -> io::Result<()> {
                             .sum::<u64>()
                             < (r - l) as u64 * u64::from(a.min_mean_q));
                 simple |= a.min_complexity > 0.0 && entropy(&rd.seq[l..r]) < a.min_complexity;
-                ranges[i] = (l, r);
+                ranges[i] = if a.keep_inline_barcodes {
+                    (0, rd.seq.len())
+                } else {
+                    (l, r)
+                };
             }
         }
         if !conflict {
@@ -866,7 +1233,22 @@ pub fn run() -> io::Result<()> {
             }
         }
         *counts.entry(label).or_default() += 1;
-        if a.discard_failed && (poor || simple) && !conflict {
+        let emitted = !(a.discard_failed && (poor || simple) && !conflict);
+        if let (Some(out), Some(sample), Some((start, end))) = (&mut umi_audit, assigned, umi) {
+            write!(out, "{ordinal}\t")?;
+            out.write_all(id(&reads[0].name))?;
+            write!(out, "\t{}\t", sample.name)?;
+            if let Some(end) = end {
+                out.write_all(b"ok\t")?;
+                for &m in &reads[0].seq[start..end] { out.write_all(&[SYMBOLS[m as usize]])?; }
+                out.write_all(b"\t")?;
+                out.write_all(&reads[0].qual[start..end])?;
+            } else {
+                out.write_all(b"short\t\t")?;
+            }
+            writeln!(out, "\t{label}\t{emitted}")?;
+        }
+        if !emitted {
             continue;
         }
         for i in 0..2 {
@@ -878,9 +1260,7 @@ pub fn run() -> io::Result<()> {
                 w.extend_from_slice(&rd.name);
                 w.push(b'\n');
                 w.extend(
-                    rd.seq[l..r]
-                        .iter()
-                        .map(|&m| if m == 0 { b'N' } else { SYMBOLS[m as usize] }),
+                    rd.seq[l..r].iter().map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize]),
                 );
                 w.extend_from_slice(b"\n+\n");
                 w.extend_from_slice(&rd.qual[l..r]);
@@ -899,6 +1279,12 @@ pub fn run() -> io::Result<()> {
         }
     }
     flush_outputs(&stage, &mut buffers, buffered)?;
+    if let Some(mut out) = umi_audit { out.flush()?; }
+    if reviewer.is_some() {
+        let [n, reviewed, promoted, accepted] = review_counts;
+        fs::write(stage.join("review-summary.tsv"), format!("templates\treviewed\tused_review_score\taccepted_with_review_score\n{n}\t{reviewed}\t{promoted}\t{accepted}\n"))?;
+    }
+    if let Some(mut f) = audit { f.flush()?; }
     let mut summary = io::BufWriter::new(File::create(stage.join("counts.tsv"))?);
     writeln!(summary, "sample_or_status\ttemplates")?;
     for (name, count) in counts {

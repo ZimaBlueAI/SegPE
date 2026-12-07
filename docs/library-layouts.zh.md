@@ -32,7 +32,7 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --outdir result
 
 ## 文库和输入选择
 
-HyperSeq（Hyper-seq）是建库方法。在 `samples.tsv` 中按对应批次的引物设计填写样本条码及相邻固定序列。CygnusBio 的单轮和多轮简并属于测序读出方式，在 `inputs.tsv` 中按测序导出的符号声明各轮观测。建库时使用的简并引物位点和测序时观测到的简并符号有各自的含义。[飞书 0.2.1 新功能说明](https://zimablueai.feishu.cn/wiki/KS27w6a9NiWT2TkYagCcczJzn2f)
+HyperSeq（Hyper-seq）是建库方法。在 `samples.tsv` 中按对应批次的引物设计填写样本条码及相邻固定序列。CygnusBio 的单轮和多轮简并属于测序读出方式，在 `inputs.tsv` 中按测序导出的符号声明各轮观测。建库时使用的简并引物位点和测序时观测到的简并符号有各自的含义。[SegPE 使用文档](https://zimablueai.feishu.cn/wiki/MFyEw1nmAi6W6BkHJOBcBCP3nLc?fromScene=spaceOverview)
 
 | 文库或测序输出 | 可直接配置的结构 | 影响结果的条件 |
 |---|---|---|
@@ -60,6 +60,19 @@ HyperSeq（Hyper-seq）是建库方法。在 `samples.tsv` 中按对应批次的
 - `--trim-q 15` 从两端去掉低于 Q15 的碱基；`--min-mean-q 20` 按剪切后的平均 Phred 过滤；`--min-length 30` 检查剩余长度。以上数值为示例，应按文库设置。
 - `--min-complexity` 使用相邻两个观测符号的 Shannon 熵（bit），再乘以有效相邻对所占比例。N 和冲突位置不提供有效对。均聚物得分 0，长 AT 交替串约 1；普通四碱基序列理论上限 4，单轮二元序列上限 2。低复杂度过滤默认关闭，应按观测字母表与片段长度分别校准。fastp 的低复杂度指标基于相邻碱基变化比例，两者阈值不可照搬。[fastp](https://github.com/OpenGene/fastp)
 - `--discard-failed` 使质控失败的整对模板不写 FASTQ；样本和各失败类别的模板数仍写入 `counts.tsv`。优先级为跨轮冲突、低质量或过短、低复杂度、分样结果。冲突保留供核查。未启用丢弃时，失败模板单独写出。
+
+## 唯一双索引（UDI）的低质量替换
+
+默认 `--errors 0` 要求精确匹配。以下命令显式启用替换纠错。示例中的 Q10 是允许纠正的错配碱基质量上限，采用 Phred+33 编码。
+
+```sh
+segpe layout --inputs inputs.tsv --samples samples.tsv --errors 2 --udi-max-mismatch-q 10 --outdir result
+```
+
+- 样本表只填写 I1、I2，两列各自在整张表中均须唯一。每列长度固定在 1 至 32 bp，限 A/C/G/T。按仪器导出方向选择 `I2` 或 `I2:rc`。
+- 每端优先精确匹配。发生替换时，该端须有且仅有一个距离为一的候选，且错配位置的 Phred 分数小于等于上限。两端须指向同一行。总预算为 `--errors 1` 或 `--errors 2`，每端最多一次。
+- 含 N、长度不符、存在歧义或两端不一致的模板进入未分类输出，原有 QC 规则仍生效。R1/R2 的内联条码布局应使用常规 `layout` 判定。
+- 提高上限可找回更多高质量真错，也可能误收更多未知近邻。若未知索引的碱基和质量与某条有效索引发生测序错误后的观测相同，此模式无法区分来源。可用独立阴性对照选择上限，并在另一批样本上复验。
 
 ## 与 11 月 25 日实验方案的关系
 

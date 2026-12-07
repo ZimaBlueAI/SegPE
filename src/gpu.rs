@@ -103,6 +103,7 @@ impl GpuMatcher {
     pub fn with_labels(packed_adapters: &[u32], labels: &[u16], max_err: u32) -> Option<GpuMatcher> {
         assert_eq!(packed_adapters.len(), labels.len());
         if packed_adapters.is_empty() {
+            log::warn!("GPU matcher received an empty adapter sequence table");
             return None;
         }
         let instance = wgpu::Instance::default();
@@ -110,7 +111,12 @@ impl GpuMatcher {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
-        }))?;
+        })).or_else(|| {
+            let available = instance.enumerate_adapters(wgpu::Backends::all());
+            log::warn!("wgpu could not select a compute adapter; visible adapters: {:?}",
+                available.iter().map(|a| a.get_info()).collect::<Vec<_>>());
+            None
+        })?;
         let ainfo = adapter.get_info();
         let info = format!("{} ({:?}, {:?})", ainfo.name, ainfo.device_type, ainfo.backend);
 
@@ -123,6 +129,7 @@ impl GpuMatcher {
             },
             None,
         ))
+        .map_err(|err| log::warn!("wgpu device request failed for {info}: {err}"))
         .ok()?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

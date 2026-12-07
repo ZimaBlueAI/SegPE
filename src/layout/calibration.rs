@@ -9,7 +9,8 @@ use std::{
 type Matrix = [[Evidence; 4]; 4];
 
 pub(super) struct Calibration {
-    segment: usize,
+    pub(super) segment: usize,
+    pub(super) conditions: Option<String>,
     matrices: Vec<Matrix>,
     // Direct offsets for the common short barcode case. Sparse, long segments
     // keep storage proportional to the number of observed calibration cells.
@@ -39,9 +40,14 @@ impl Calibration {
         let width = table[0].parts[segment].len();
         let mut panel = HashMap::new();
         let mut counts = HashMap::new();
+        let mut conditions = None;
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
             match fields.as_slice() {
+                ["conditions", digest] if conditions.is_none() && digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    conditions = Some(digest.to_string());
+                }
                 ["barcode", name, seq]
                     if !name.is_empty()
                         && seq.len() == width
@@ -124,6 +130,7 @@ impl Calibration {
         }
         Ok(Self {
             segment,
+            conditions,
             matrices,
             offsets,
             overflow,

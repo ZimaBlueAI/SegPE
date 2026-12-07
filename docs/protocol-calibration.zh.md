@@ -13,7 +13,7 @@ python scripts/learn_panel.py export --panel panel.tsv --cohort libA-chemA-R1 --
 segpe layout --inputs inputs.tsv --samples samples.tsv --errors 1 --quality-odds 4 --neighbor-odds 1.5 --quality-model substitutions.tsv --quality-cohort libA-chemA-R1 -o calibrated-output
 ```
 
-参考名和参考序列必须与 samples.tsv 在所选段逐一对应。可选择 R1-prefix、R1-suffix、R2-prefix、R2-suffix、I1、I2。训练时第一个位置必须对应该段第一个碱基，包括该段已声明的固定序列。一个模型描述一个段；同一分子其他段仍可参与原有比对和 Phred 判定。程序会在发布输出前拒绝不匹配的样本表或 cohort。cohort 是用户提供的标识，软件无法自动发现同名试剂发生漂移。
+参考名和参考序列必须与 samples.tsv 在所选段逐一对应。可选择 R1-prefix、R1-suffix、R2-prefix、R2-suffix、I1、I2。训练时第一个位置必须对应该段第一个碱基，包括该段已声明的固定序列。每个模型文件描述一个段，可重复指定 --quality-model 以同时加载不同段的校准表；未提供模型的段使用 Phred 基线。程序会在发布输出前拒绝不匹配的样本表或 cohort。cohort 是用户提供的标识，软件无法自动发现同名试剂发生漂移。
 
 训练计数向 Phred 基线平滑。Rust 在开始运行时算好位置、Q 值和四种读出之间的概率，因此逐 read 分类不会调用 Python。共同固定碱基用于定位，不为样本身份重复计分。--quality-odds 比较候选与另一已知样本、四碱基均匀未知来源；--neighbor-odds 额外比较“获胜候选的一个可变位置被均匀替换”这一替代假设。后者考虑每个可变位置的三个替换，其中也可能包含有效样本条码。两项均为似然比，不能直接换算成本批次的正确概率。精确命中、歧义 indel 和预算外候选沿用已有规则。
 

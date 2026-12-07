@@ -1,7 +1,7 @@
 //! Likelihood-ratio test for minimum-distance substitution candidates.
 use super::calibration::Calibration;
 use super::{bad, score, Read, Sample, Stream};
-use std::{io, path::Path};
+use std::{io, path::PathBuf};
 
 #[derive(Clone, Copy)]
 pub(super) struct Evidence {
@@ -27,7 +27,7 @@ pub(super) struct Model {
     emissions: [[Evidence; 2]; 94],
     threshold: f64,
     neighbor_odds: Option<f64>,
-    calibration: Option<Calibration>,
+    calibration: [Option<Calibration>; 6],
 }
 
 pub(super) struct Decision {
@@ -41,7 +41,8 @@ impl Model {
         streams: &[Stream],
         odds: f64,
         neighbor_odds: Option<f64>,
-        model: Option<(&Path, &str)>,
+        models: &[PathBuf],
+        cohort: Option<&str>,
     ) -> io::Result<Self> {
         if !odds.is_finite() || odds <= 1.0 {
             return Err(bad("--quality-odds must be finite and greater than one"));
@@ -96,14 +97,24 @@ impl Model {
             let error = error_probability(q);
             [Evidence::new(1. - error, 1.), Evidence::new(error / 3., 1.)]
         });
+        let mut calibration = std::array::from_fn(|_| None);
+        let mut expected_conditions = None;
+        for path in models {
+            let model = Calibration::load(path, cohort.ok_or_else(|| bad("missing calibration cohort"))?, table)?;
+            if expected_conditions.get_or_insert_with(|| model.conditions.clone()) != &model.conditions {
+                return Err(bad("calibration models have different library or sequencing conditions"));
+            }
+            let segment = model.segment;
+            if calibration[segment].replace(model).is_some() {
+                return Err(bad("duplicate calibration for the same barcode segment"));
+            }
+        }
         Ok(Self {
             variable,
             emissions,
             threshold: odds.ln(),
             neighbor_odds,
-            calibration: model
-                .map(|(path, cohort)| Calibration::load(path, cohort, table))
-                .transpose()?,
+            calibration,
         })
     }
 
@@ -148,7 +159,7 @@ impl Model {
                 let q = (read.qual[offset + pos] - 33) as usize;
                 let reference = sample.parts[part][pos];
                 let evidence = self
-                    .calibration
+                    .calibration[part]
                     .as_ref()
                     .and_then(|m| m.get(part, pos, q, reference, observed))
                     .unwrap_or(self.emissions[q][usize::from(reference != observed)]);

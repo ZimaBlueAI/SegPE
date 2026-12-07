@@ -18,6 +18,82 @@ after removing adapters via adapter-index sequences.
 - Multi-threaded, SIMD-accelerated (AVX2 / NEON), with a bounded memory budget.
 - **Sample sheets.** Combine barcodes from R1, R2, I1 and I2, or read synchronized FASTQ from multiple sequencing rounds. Use `segpe inspect` to check which samples are distinguishable with the available reads.
 
+### What changed in 0.2.3 (development)
+
+- **Exact dual-index lookup.** `layout --errors 0` automatically uses a direct lookup for eligible fixed-length I1/I2 panels. The full index pair must occur in the sample sheet; two individually valid indexes do not make an unlisted pair valid.
+- **Opt-in UDI rescue with index qualities.** `--udi-max-mismatch-q Q` allows at most one substitution per index, only at Phred ≤ Q and only when both indexes independently identify the same sample. Start with exact matching and validate rescue on held-out controls before using it in production.
+- **Keep inline sample barcodes.** `layout --keep-inline-barcodes` demultiplexes without removing the matched R1/R2 prefix or suffix from the output. Use it when downstream tools still need the original inline segment and its quality values.
+- **Paired-end readthrough fixes.** The adapter command can use an informative mate overlap to avoid clipping adapter-like sequence inside the insert and better handle short adapter tails and certain two-base inserts. Supply the observed 3′ adapter sequences and validate on known short-insert and no-trim controls. Enable `--merge-pe` only if the downstream workflow wants merged reads.
+- **Paired FASTQ output.** In multi-threaded runs, mates in the two output files for a sample are now written in the same order. The order of whole batches can still differ between runs.
+- **Mate overlap.** Merging checks that the overlap has enough informative bases and protects a merged template from a second standalone 3′ adapter trim. For noisy data, `--merge-pe --merge-error-percent 5` permits additional mismatches proportional to the overlap length. Check both true merges and accidental merges before enabling it.
+- **Optional tail trimming.** Add `--poly-interrupted` to `--poly-trim N` for terminal homopolymers interrupted by one substituted base. Genuine homopolymers can look identical. With `--qual-trim Q`, the optional `--qual-window W` also examines internal windows, so a low-quality stretch can cause high-quality sequence downstream to be discarded.
+- **Mate-supported poly trimming.** For unmerged paired reads, add `--poly-mate` to `--poly-trim N`. SegPE checks the 36 bases upstream of a candidate for a unique overlap, then weights agreement and disagreement with the opposite mate by its Phred scores. Strong support can protect a natural 3′ tail. Add `--poly-interrupted` to consider one substitution. When the origin is unresolved, `--poly-unresolved single` (default) applies the single-read rule, `trim` removes the entire candidate, and `keep` retains it. `keep` requires `--poly-mate`; `trim` can also be used with single-end input. These policies apply to the 3′ end.
+- **Protocol-specific barcode correction.** In `layout`, `--substitution-window W` restricts a group of substitutions to a window of W cycles in one barcode segment. Use it only for a validated burst-error profile. For fixed-width inline barcodes with a reproducible rise in quality at the insert, `--indels --errors 2 --boundary-quality-gap 10` requires a unique supported boundary. Uniform qualities provide no boundary evidence in this mode.
+- For paired 5′ inline barcodes with a reliable R1 anchor, `layout --r2-substitution-masks masks.txt` accepts a sample only when R1 matches exactly and a single registered R2 is compatible with the observed substitutions. Each line describes one allowed R2 pattern from 5′ to 3′. For an eight-base barcode, `00000000` allows an exact match and `01110000` allows substitutions at cycles 2–4 together. Include the all-zero line and validate the other patterns on independent controls from the same protocol. Unlisted patterns can lose genuine reads.
+- Add `--r2-mask-reject-unused` when an R2 compatible with a different registered R1 also counts as evidence of an unregistered pair. The stricter rule can reject genuine reads that are indistinguishable from unused combinations.
+- For fixed paired 5′ barcodes with calibrated Phred scores, `layout --paired-index-odds 256` compares the winning sample with all competing samples and background combinations, including a foreign barcode on either or both ends. The model gives equal prior mass to registered samples collectively and the background collectively. Set the threshold with independent controls that include your expected unknowns. An odds threshold does not specify a false-acceptance rate.
+- For a recurrent deletion confirmed by library controls, `layout --r1-barcode-deletion 4:2` tests both the intact R1 prefix and its sequence after deleting two bases starting at reference cycle 4. It trims only a uniquely supported boundary. Add `--boundary-quality-gap 10` when the protocol also supplies a validated quality increase from barcode to insert. The quality evidence can distinguish two otherwise compatible lengths. Alternatively, pass a control file to the same option, e.g. `--r1-barcode-deletion controls.tsv`. Each tab-separated row contains the expected barcode and the observed barcode (uppercase A/C/G/T, without a header). The observed boundary must be known independently. Use controls from the same library preparation with the same reference barcode length. Intact controls are accepted alongside deletion controls. If the observations cannot establish one common deletion unambiguously, SegPE reports an error before processing reads.
+
+#### Paired barcode calibration
+
+For fixed R1/R2 inline prefixes, `layout --paired-index-odds` can use a profile
+fitted on independent controls from the same library preparation and sequencing
+conditions. SegPE learns substitution probabilities for each end and Phred score,
+and base frequencies for foreign barcodes. It keeps the nominal model where the
+controls give insufficient evidence for a change.
+
+```sh
+python scripts/learn_paired_odds_profile.py controls.tsv.gz paired.profile
+segpe layout --inputs inputs.tsv --samples samples.tsv --paired-index-odds 4 --paired-odds-profile paired.profile -o classified
+```
+
+The fitting script uses Python 3 and its standard library. Supply a tab-separated
+file (plain or gzip) with the header below and one row per control barcode end.
+Both R1 and R2 need known and foreign examples. `reference` is the independently
+known barcode before sequencing, including the true external barcode for a
+foreign end. `observed` is the sequenced barcode and `quality` is its Phred+33
+string. All three fields must have the same length. A foreign end can be paired
+with a known end. Use independent libraries or read sets for evaluation.
+
+```text
+end	role	reference	observed	quality
+R1	known	ACGTTGCA	ACGTCGCA	III5IIII
+R2	foreign	GTACCTGA	GTACCTGA	IIIIIIII
+```
+
+The two rows illustrate the format. Fit once, then reuse the profile with Rust
+`layout`. The odds value of 4 is an example operating point. Measure known
+recall and unknown acceptance on your own controls before selecting it.
+
+#### Experimental quality policies for long G tails
+
+For paired-end QC with `--poly-trim 10 --poly-interrupted --poly-mate`, select
+one of the following policies with the existing `--poly-unresolved` option.
+
+| Policy | Handling of the unresolved 3′ G tail |
+|---|---|
+| `single` (default) | Apply the existing single-read trimming rule. |
+| `quality-prefix` | Preserve the consecutive Q20-or-higher bases at the start of a qualifying terminal G run. This can retain an entire high-quality artificial tail. |
+| `quality-transition` | Preserve that prefix only when a base below Q20 occurs inside the run. An entirely high-quality unresolved tail follows the existing rule. |
+
+Both quality policies use mate evidence first and apply only to a terminal G
+run meeting the configured minimum length. On SRR9091899 they preserved more
+independently supported G bases; the prefix policy also retained more artificial
+sequence in controls lacking mate coverage. Use known natural and artificial
+tails to evaluate the tradeoff.
+
+**Threading.** The main preprocessing command uses `--num-threads` for compute
+workers and has separate reader and writer threads. Choose a worker count by
+timing representative input on the intended storage. The `layout` barcode
+classifier currently scores reads serially and can flush multiple outputs in
+parallel. It does not automatically select a worker count from measured I/O.
+
+### What changed in 0.2.2
+
+- **Paired-end readthrough.** SegPE checks the overlap between the two mates to locate the insert boundary. This helps trim very short adapter remnants and merge fully overlapping reads.
+- **Barcode correction.** The layout decoder can use base qualities, substitution counts learned from labelled controls, and observed background barcodes to score competing samples. An independent index can confirm an assignment. Negative controls can calibrate the acceptance threshold to a target unknown false acceptance rate.
+- **Across sequencing runs.** Update a calibration snapshot with a labelled batch, evaluate it on a held-out batch, then load the selected model for the next run. Within a run, `--online-cache` reuses previous decisions. Adapter-trimming settings are supplied by the user.
+
 ## Install
 
 ```bash
@@ -113,6 +189,40 @@ segpe inspect --inputs inputs.tsv --samples samples.tsv --errors 1
 segpe layout --inputs inputs.tsv --samples samples.tsv --errors 1 -o output-indexed
 ```
 
+#### Recommended: exact UDI first, rescue only after validation
+
+For PE, add a row such as `R2<TAB>read2.fastq<TAB>IUPAC` to `inputs.tsv` (use literal tabs). If the sequencer exports I2 reverse-complemented relative to the sample sheet, declare the source as `I2:rc` after checking against known controls. Start with:
+
+```bash
+segpe inspect --inputs inputs.tsv --samples samples.tsv --errors 0
+segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 -o output-udi-exact
+```
+
+The exact fast path applies to fixed-width A/C/G/T indexes (1–32 bases per end), without inline sample segments, indels or an explicit online cache. The sample sheet above demonstrates dual-index matching but **is not a UDI rescue panel**: it reuses I1. For rescue, each end must identify a unique row. For example:
+
+```tsv
+sample_A	.	.	.	.	AACCGGTT	ACGTACGT
+sample_B	.	.	.	.	TTGGCCAA	TGCATGCA
+```
+
+When index FASTQs carry native Phred+33 scores, compare exact matching with this conservative starting configuration in a new directory:
+
+```bash
+segpe layout --inputs inputs.tsv --samples udi.tsv --errors 1 --udi-max-mismatch-q 10 -o output-udi-rescue
+```
+
+`--errors 1` allows one correction across the pair; `--errors 2` allows one on each end, never two on one end. Non-ACGT, wrong-length, ambiguous and discordant indexes are not rescued. Check `counts.tsv` and score per-read assignments on independently labelled known and unknown controls. Low-quality unknowns can still be accepted. Do not use synthetic or missing index quality as evidence for rescue.
+
+#### Recommended: preserve inline barcodes when downstream needs them
+
+Use a sample sheet describing the intended inline sample prefix/suffix and retain it only when another tool needs it (for example, a spatial pipeline consuming the original barcode segment):
+
+```bash
+segpe layout --inputs inputs.tsv --samples inline-samples.tsv --errors 0 --keep-inline-barcodes -o output-inline
+```
+
+Without this flag, assigned inline segments are removed. With it, matched R1/R2 inline segments and their qualities remain in output; length, mean quality and complexity filters still inspect only the payload. Do not combine it with `--trim-q`. Output still follows declared orientation and multi-round decoding, so this is not a byte-for-byte passthrough mode. It does not infer spatial coordinates or extract or deduplicate UMIs.
+
 `inspect` checks the declared barcodes for possible collisions. In `layout`, the error allowance applies to all required segments combined. Add `--indels` to allow insertions and deletions. Omit `--samples` to run quality control alone, for example with `--trim-q 15 --min-length 30`. For repeated barcode observations, `--online-cache` can reuse decisions within a run.
 
 **Per-barcode correction radius.** For fixed-length A/C/G/T barcodes at the start of R1, use `segpe layout --errors 1 --local-radius` with your input and sample sheets. SegPE allows a substitution for a barcode whose Hamming distance to every other sample’s barcode is at least three. Closely spaced barcodes require an exact match. This lets an isolated barcode retain its correction radius when other samples share a close pair. A near match from an unknown source can still enter a sample. Include nearby unknowns when validating thresholds and use `--quality-odds` and `--neighbor-odds` if quality evidence is available.
@@ -136,7 +246,27 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --barcode-aliases aliases
 
 ## Benchmarks
 
-The [original v0.2 README](https://github.com/ZimaBlueAI/SegPE/blob/ab6d14c5161712ff98de63198cd510698df62ee4/README.md#benchmarks) records the input sizes, thread counts, plain FASTQ and BGZF timings, and the Cutadapt comparison. The 0.2.1 source archive includes the follow-up results under `docs/feedback-1125/`.
+**SegPE on different machines.** The original v0.2 benchmark used 2.5 million read pairs (1.67 GB of plain FASTQ), 384 anchored 16 bp adapters and 196 index sequences. Wall times include I/O and reflect each machine's storage and thread count.
+
+![SegPE elapsed time: Windows 0.68 s, WSL2 0.41 s, DGX Spark 0.34 s, MacBook Air M5 0.33 s](docs/benchmarks/architecture.png)
+
+The 0.2.2 CPU checks used the same fixtures on both machines. Values below are median seconds from three measured runs on M5 and five on DGX Spark.
+
+| SegPE workload | MacBook Air M5 CPU | DGX Spark CPU |
+|---|---:|---:|
+| Barcode classification, 300,000 templates | **0.05494** | 0.07068 |
+| Fixed barcode, 20,000 templates | 0.00436 | **0.00423** |
+| Anchored barcode, 20,000 templates | **0.00446** | 0.00451 |
+
+On the 20,000-template fixed-barcode fixture, DGX Spark CUDA took 0.28680 s including startup. Both CPU and CUDA produced 20,000 correct calls.
+
+**0.2.3 development results.** On DGX Spark, a 96-sample synthetic panel of 48,000 PE templates with separate I1 and I2 FASTQs tested the exact lookup end to end. Both builds assigned 32,000 valid pairs and rejected 16,000 negative pairs; all 194 output FASTQs matched the truth set. The single-core median fell from 67.91 to 47.05 ms. A separate 24,000-pair synthetic stress test compares exact matching, Hamming correction and quality-gated UDI rescue; rescue reduced wrong-sample assignments in this fixture but still accepted some low-quality unknown indexes.
+
+**Historical competitor results.** SegPE 0.2.2 tied Cutadapt and Pheniqs MDD on Cetus header-derived demultiplexing (39,556/40,000 source-file matches under a one-substitution rule). On a separate synthetic readthrough fixture built from Cetus templates, SegPE 0.2.2, fastp and Cutadapt correctly trimmed 2,000, 1,993 and 1,568 of 2,000 ends, respectively. These are not 0.2.3 competitor runs.
+
+See the [benchmark report](docs/benchmarks/README.md) for dataset sizes and types, evaluation rules, parameter and result tables, archive paths and the remaining release comparisons.
+
+[Original v0.2 benchmark, including compressed FASTQ and Cutadapt timings](https://github.com/ZimaBlueAI/SegPE/blob/ab6d14c5161712ff98de63198cd510698df62ee4/README.md#benchmarks)
 
 ## Correctness fixes in v0.2
 
@@ -178,20 +308,29 @@ For quality-based barcode correction, add `--canonical-only-correction` to the l
 
 For libraries with independently labelled negative controls, `scripts/learn_barcode_background.py --barcode-aliases aliases.tsv --controls batch1.tsv batch2.tsv --out background.tsv` estimates the frequencies of known and unknown observations. Run layout with the matching alias file and cohort, `--errors 1 --barcode-background background.tsv --min-posterior 0.9`. This estimates the most likely sample against both negative controls and competing samples using Phred scores. Select the probability threshold on a separate validation batch with a representative unknown fraction.
 
+To set an unknown false acceptance target, replace `--min-posterior` with `--negative-controls heldout.tsv --target-far 0.01`. Supply three tab-separated fields per row (label, observed R1 barcode, Phred+33 quality string). The calibration uses rows labelled `UNKNOWN` and writes the cutoff and control counts to `far-calibration.tsv`. Freeze that cutoff with `--min-posterior` for subsequent batches. Use independent negative controls representative of the intended library and run conditions. The one-sided 95% tolerance bound assumes exchangeable observations. A 1% target requires at least 299 independent negative observations. Monitor both unknown acceptance and known-sample recall when the chemistry or barcode set changes.
+
+For a library with an independently sequenced sample index, add its FASTQ to the input manifest (`I1`, `I2` or the corresponding `:rc` orientation). With the background model, `--confirm-index indexes.tsv` requires an exact index prefix matching the proposed R1 sample. The sheet starts with `sample<TAB>I1` or `sample<TAB>I2` and contains one unique equal-length A/C/G/T index per sample. A discordant, ambiguous or short index leaves the read unclassified. With `--confirm-one-substitution`, SegPE can recover one substituted A/C/G/T base when the minimum Hamming distance between confirmation indexes is at least three (up to 32 bases). Optional `--negative-pooling` in the background trainer shares a fraction of negative counts among comparable barcode neighborhoods. Its default is zero.
+
+To calibrate the false acceptance rate of the complete two-index decision, supply an optional fourth control column with the observed confirmation barcode from the same molecule. Use the fixed-width prefix in the orientation of the confirmation sheet, after reverse complementation if needed. Every row must use the same format. Mismatching indexes count as rejections, including in the denominator. Three-column controls continue to calibrate the R1 decision alone. Match the negative controls to the expected index swapping and contamination patterns.
+
 In paired-end trimming with declared 3′ adapters, SegPE checks short adapter prefixes against the reverse-complement overlap of both mates. A uniquely supported insert boundary can resolve read-through shorter than the seed. This check runs on unmerged pairs with unindexed 3′ adapters.
+
+For eight-base R1 barcodes, `--pooled-noise FRACTION` scores every registered barcode using base quality and its labelled abundance, then sums the evidence by sample. Supply the expected fraction of unknown reads and calibrate with independent negative controls. Use this option with `--barcode-background` and `--errors 1`. The pooled scorer considers substitutions at all eight positions. Add `--pooled-bound` to check the nearest candidates first and fall back to full scoring whenever the decision is uncertain. Calibration still uses full scores. The default background scorer uses a local one-substitution neighborhood.
+
+An experimental eight-base R1 reviewer is available on this branch. Train a lookup table from labelled controls with `scripts/train_r1_review.py`, then pass `--r1-review TABLE` to `segpe layout` with the matching sample sheet, barcode aliases and background. Set the decision threshold using separate negative controls (`--negative-controls FILE --target-far RATE`). The reviewer uses Rust lookups at run time. `--review-audit` records each reviewed read and its decision.
 
 ## Documentation
 
-- [SegPE 0.2.1 feature guide on Feishu (Chinese)](https://zimablueai.feishu.cn/wiki/KS27w6a9NiWT2TkYagCcczJzn2f)
 - [Library layouts and sequencing rounds (Chinese)](docs/library-layouts.zh.md)
 - [Barcode checks, caching and cross-batch calibration (Chinese)](docs/breeding-online.zh.md)
-- [Original Feishu usage guide (Chinese)](https://zimablueai.feishu.cn/wiki/MFyEw1nmAi6W6BkHJOBcBCP3nLc?from=from_copylink)
+- [Original Feishu usage guide (Chinese)](https://zimablueai.feishu.cn/wiki/MFyEw1nmAi6W6BkHJOBcBCP3nLc?fromScene=spaceOverview)
 - [Notion guide (Chinese)](https://past-midnight-b4b.notion.site/SegPE-299c19073d5c4f1b95452cbc04f7e650)
 - [Notion Usage](https://past-midnight-b4b.notion.site/SegPE-Usage-Documentation-675058e883314ea38ef6e9e90193a476)
 
 ## Version
 
-0.2.2, build-261126
+0.2.3 development, build-261127
 
 ## License
 
@@ -200,3 +339,51 @@ Licensed under either of [Apache License, Version 2.0](./LICENSE) or
 contribution intentionally submitted for inclusion in this crate by you, as defined in
 the Apache-2.0 license, shall be dual licensed as above, without any additional terms or
 conditions.
+
+### Declared inline R1 UMI (`layout`)
+
+Use `--r1-umi-length N` only when the library specifies a positive, fixed-length
+UMI immediately after the matched R1 prefix (at cycle 1 for external-index-only
+layouts), before any matched suffix. Nothing is inferred from similarity. Sample
+assignment happens first, using the existing sample sheet and matching options.
+For example, for paired payload reads with external UDI reads:
+
+```text
+# inputs.tsv (tab-separated)
+R1	r1.fq	IUPAC
+R2	r2.fq	IUPAC
+I1	i1.fq	IUPAC
+I2	i2.fq	IUPAC
+```
+```text
+# samples.tsv: sample R1-prefix R1-suffix R2-prefix R2-suffix I1 I2
+well_A	.	.	.	.	AAAA	CCCC
+well_B	.	.	.	.	TTTT	GGGG
+```
+```sh
+segpe layout --inputs inputs.tsv --samples samples.tsv --r1-umi-length 4 --outdir assigned
+```
+
+For SE with a declared spatial prefix, supply only R1 and a seven-column row
+such as `spot_A  ACGT  .  .  .  .  .` (use tabs). `ACGT` + `TGCA` + `GATT`
+yields UMI `TGCA` and payload `GATT` with the above length.
+
+* Default FASTQ output excludes the matched inline barcode(s) and the declared
+  UMI. Terminal trimming, length, mean quality and complexity see only the
+  remaining payload. `--keep-inline-barcodes` preserves the whole read including
+  the UMI but still applies the same payload QC; it still conflicts with `--trim-q`.
+* An assigned R1 too short to contain the complete UMI is `lowquality`: neither
+  mate is cut and no partial UMI is called. A complete UMI with no insert is
+  recorded, then subject to normal minimum length. Failed templates follow
+  `--discard-failed` as pairs. Unknown, ambiguous or conflicting assignments
+  never undergo UMI extraction; independently requested ordinary QC still applies.
+* `umi.tsv` has one row per uniquely assigned template in input order, even if
+  discarded: 1-based input ordinal, normalized read ID (including `@`), assigned
+  sample, `ok`/`short`, UMI sequence, Phred+33 quality, final output label and
+  `emitted`. Empty sequence/quality denote `short`. The ordinal distinguishes
+  duplicate IDs. Sequence and qualities are oriented layout observations (IUPAC
+  consensus and minimum quality for synchronized rounds), not raw round bytes.
+  Headers are unchanged. Without the option no sidecar is created.
+
+
+For paired 8-base inline indexes, `layout --paired-error-profiles R1.tsv R2.tsv --paired-profile-cohort LOT --paired-background-ratio 0.03` scores both ends using substitution counts from labelled controls. Generate one profile per end with `learn_r1_error_profile.py` and the same cohort value. The decoder checks registered pairs against unused pairings, one unrelated end, and two unrelated ends. A ratio of 0.03 is an experimental operating point. Choose the ratio on matched controls before testing a new batch. This mode expects unambiguous A/C/G/T indexes and distinct registered pairs.

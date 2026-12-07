@@ -96,6 +96,18 @@ struct Args {
     #[arg(long, default_value_t = false)]
     merge_pe: bool,
 
+    /// Additional percent mismatches permitted in a mate overlap (0 keeps the absolute error limit).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=20))]
+    merge_error_percent: u8,
+
+    /// Require stronger evidence for short dovetail overlaps using a flank-composition collision model.
+    #[arg(long, requires = "merge_pe")]
+    merge_conservative: bool,
+
+    /// Recover 6-23 bp inserts with two independently observed declared 3' adapter prefixes.
+    #[arg(long, requires = "merge_pe")]
+    merge_short_inserts: bool,
+
     /// Number of error tolerance
     #[arg(long, default_value_t = 1)]
     error_tolerance: u8,
@@ -128,9 +140,13 @@ struct Args {
     #[arg(long, default_value_t = -1)]
     gap_extend_score: i8,
 
-    /// Low quality pruning threshold (Phred score, automatic ASCII recognition), no pruning if not set
+    /// Trim terminal bases below this Phred score (see --quality-ascii-offset).
     #[arg(long, default_value_t = 0)]
     qual_trim: u8,
+
+    /// With --qual-trim, cut at the first low-Q base in the first failing mean-Phred window.
+    #[arg(long, default_value_t = 0)]
+    qual_window: usize,
 
     /// Minimum mean Phred of the retained insert.
     #[arg(long, default_value_t=0)]
@@ -152,9 +168,21 @@ struct Args {
     #[arg(long, default_value_t = false)]
     n_trim: bool,
 
-    /// Whether to trim poly-A/C/G/T at both ends
+    /// Minimum matching bases in a terminal poly-A/C/G/T run. Zero disables both-end trimming.
     #[arg(long, default_value_t = 0)]
     poly_trim: usize,
+
+    /// Bridge one substituted base between same-base runs that jointly meet --poly-trim.
+    #[arg(long)]
+    poly_interrupted: bool,
+
+    /// Use high-quality opposite-mate support to refine a 3' poly boundary on unmerged pairs.
+    #[arg(long, requires = "pe2_fastq")]
+    poly_mate: bool,
+
+    /// How to handle a 3' poly candidate without decisive mate evidence. Quality policies apply only to long G tails.
+    #[arg(long, value_enum, default_value_t = PolyUnresolved::Single)]
+    poly_unresolved: PolyUnresolved,
 
     /// The minimum retention length after removing low quality values. If it is shorter than this length, it will be classified as low quality
     #[arg(long, default_value_t = 50)]
@@ -281,6 +309,7 @@ const VAR_COUNT: usize = 3;
 /// Maps `(classification, variant)` to a dense output-file id so the hot loop
 /// never formats a filename. Previously every read did two `format!` calls.
 struct OutputFiles {
+    stream_ids: Vec<u32>,
     paths: Vec<String>,
 }
 
@@ -289,7 +318,11 @@ impl OutputFiles {
         let mut paths = Vec::with_capacity(interner.len() * VAR_COUNT);
         for id in 0..interner.len() {
             let cls = &interner.names[id];
-            let plain = if cls.is_empty() { "unclassified" } else { cls.as_str() };
+            let plain = if cls.is_empty() {
+                "unclassified"
+            } else {
+                cls.as_str()
+            };
             paths.push(format!("{}_{}.fastq", prefix1, plain));
             paths.push(if prefix2.is_empty() {
                 String::new()
@@ -305,12 +338,29 @@ impl OutputFiles {
             };
             paths.push(format!("{}_{}.fastq", prefix1, merged));
         }
-        OutputFiles { paths }
+        // Distinct stream roles may resolve to the same physical FASTQ.
+        // All such chunks must share one writer, handle and output buffer.
+        let mut unique = Vec::new();
+        let mut by_path = HashMap::new();
+        let stream_ids = paths
+            .into_iter()
+            .map(|path| {
+                *by_path.entry(path.clone()).or_insert_with(|| {
+                    let id = unique.len() as u32;
+                    unique.push(path);
+                    id
+                })
+            })
+            .collect();
+        OutputFiles {
+            paths: unique,
+            stream_ids,
+        }
     }
 
     #[inline]
     fn id(&self, cls: NameId, variant: usize) -> u32 {
-        cls as u32 * VAR_COUNT as u32 + variant as u32
+        self.stream_ids[cls as usize * VAR_COUNT + variant]
     }
 
     fn len(&self) -> usize {
@@ -382,21 +432,24 @@ struct OutBufs {
     per_file_limit: usize,
     total_limit: usize,
     txs: Vec<SyncSender<OutChunk>>,
+    paired_flush: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 impl OutBufs {
-    fn new(n_files: usize, txs: Vec<SyncSender<OutChunk>>, mem: &MemBudget) -> OutBufs {
+    fn new(n_files: usize, txs: Vec<SyncSender<OutChunk>>, mem: &MemBudget,
+           paired_flush: Option<Arc<std::sync::Mutex<()>>>) -> OutBufs {
         OutBufs {
             bufs: (0..n_files).map(|_| Vec::new()).collect(),
             total: 0,
             per_file_limit: mem.out_per_file,
             total_limit: mem.out_total,
             txs,
+            paired_flush,
         }
     }
 
     #[inline]
-    fn push_record(&mut self, file_id: u32, blk: &ReadBlock, rec: &Rec) {
+    fn append_record(&mut self, file_id: u32, blk: &ReadBlock, rec: &Rec) -> bool {
         let buf = &mut self.bufs[file_id as usize];
         let before = buf.len();
         for span in [rec.name, rec.seq, rec.plus, rec.qual] {
@@ -404,10 +457,23 @@ impl OutBufs {
             buf.push(b'\n');
         }
         self.total += buf.len() - before;
-        if buf.len() >= self.per_file_limit {
-            self.flush_one(file_id as usize);
+        buf.len() >= self.per_file_limit || self.total >= self.total_limit
+    }
+
+    fn push_record(&mut self, file_id: u32, blk: &ReadBlock, rec: &Rec) {
+        if self.append_record(file_id, blk, rec) {
+            if self.paired_flush.is_some() || self.total >= self.total_limit {
+                self.flush_all();
+            } else {
+                self.flush_one(file_id as usize);
+            }
         }
-        if self.total >= self.total_limit {
+    }
+
+    fn push_pair(&mut self, ids: [u32; 2], left: &ReadBlock, right: &ReadBlock, index: usize) {
+        let full_left = self.append_record(ids[0], left, &left.recs[index]);
+        let full_right = self.append_record(ids[1], right, &right.recs[index]);
+        if full_left || full_right {
             self.flush_all();
         }
     }
@@ -426,6 +492,10 @@ impl OutBufs {
     }
 
     fn flush_all(&mut self) {
+        // Enqueue both halves before another worker can interleave a batch.
+        // File writers still drain their own bounded queues concurrently.
+        let lock = self.paired_flush.clone();
+        let _guard = lock.as_ref().map(|lock| lock.lock().unwrap());
         for i in 0..self.bufs.len() {
             self.flush_one(i);
         }
@@ -441,94 +511,182 @@ impl OutBufs {
 ///
 /// Overlap acceptance is an edit-distance test now, so the alignment scoring
 /// knobs (`--match-score` and friends) no longer take part here.
-fn merge_pe(
-    blk1: &mut ReadBlock,
-    blk2: &mut ReadBlock,
-    seed_length: usize,
-    error_tolerance: u8,
-) {
+fn merge_pe(blk1: &mut ReadBlock, blk2: &mut ReadBlock, seed_length: usize, error_tolerance: u8,
+            error_percent: u8, conservative: bool, adapters: &[Option<Vec<u8>>]) {
     let n = blk2.recs.len().min(blk1.recs.len());
     // Scratch reused across the whole block: the reverse complement, the
     // reversed quality string and the seed hit list used to allocate per read.
     let mut rc_buf: Vec<u8> = Vec::new();
     let mut qual_rev: Vec<u8> = Vec::new();
-    let mut match_pos: Vec<i16> = Vec::new();
-
+    let mut offsets = Vec::new();
+    let short_adapters = readthrough::short_adapter_prefixes(adapters);
     for i in 0..n {
         let r1 = blk1.recs[i];
         let r2 = blk2.recs[i];
-        let read1_len = r1.seq.len as usize;
-
         simd::reverse_complement_into(blk2.get(r2.seq), &mut rc_buf);
-        let read2_len = rc_buf.len();
+        let a = blk1.get(r1.seq);
+        let offset = merge_offset(a, &rc_buf, seed_length, error_tolerance, error_percent, conservative, &mut offsets);
+        let Some(offset) = offset.or_else(|| {
+            if short_adapters.is_empty() { return None; }
+            let n = readthrough::short_insert(a, blk2.get(r2.seq), &rc_buf, &short_adapters, error_tolerance)?;
+            Some(n as isize - rc_buf.len() as isize)
+        })
+        else {
+            continue;
+        };
         simd::reverse_into(blk2.get(r2.qual), &mut qual_rev);
+        // R1 begins at fragment position zero; the last base of reversed
+        // R2 marks the other end. Exclude adapter overhangs outside it.
+        let start = offset.max(0) as usize;
+        let skip = (-offset).max(0) as usize;
+        let end = a.len().min((offset + rc_buf.len() as isize) as usize);
+        let (seq, qual) = merge_pe_by_qual(
+            &a[..end],
+            &rc_buf[skip..],
+            &blk1.get(r1.qual)[..end],
+            &qual_rev[skip..],
+            start,
+        );
+        let raw = blk1.get(r1.name);
+        let mut name = raw[..trim_end_len(raw)].to_vec();
+        name.extend_from_slice(b" merged");
+        blk1.recs[i].name = blk1.intern(&name);
+        blk1.recs[i].seq = blk1.intern(&seq);
+        blk1.recs[i].qual = blk1.intern(&qual);
+        blk2.recs[i] = Rec::default();
+    }
+}
 
-        if read2_len < seed_length {
+/// Find the longest supported ungapped overlap. End seeds also detect
+/// read-through where R2 begins to the left of R1 after reverse complementation.
+fn merge_offset(
+    a: &[u8],
+    b: &[u8],
+    seed: usize,
+    tolerance: u8,
+    error_percent: u8,
+    conservative: bool,
+    offsets: &mut Vec<isize>,
+) -> Option<isize> {
+    if seed == 0 || seed > a.len().min(b.len()) {
+        return None;
+    }
+    offsets.clear();
+    let end = b.len() - seed;
+    for j in [0, 1, end, end.saturating_sub(1)] {
+        if j + seed > b.len() {
             continue;
         }
+        collect_merge_offsets(a, b, seed, j, offsets);
+    }
+    let (placement, retry) = assess_merge_offsets(a, b, seed, tolerance, error_percent, conservative, offsets);
+    // In the noise-tolerant mode a substitution can spoil two adjacent end
+    // seeds. Try independent internal seeds for long overlaps only. Preserve
+    // ambiguity and repeat rejections from the first pass.
+    if placement.is_some() || !retry || error_percent == 0 || a.len().min(b.len()) < 32 || end < 24 {
+        return placement;
+    }
+    offsets.clear();
+    for j in [12, end-12] {
+        collect_merge_offsets(a, b, seed, j, offsets);
+    }
+    let (offset, _) = assess_merge_offsets(a, b, 32.max(seed), tolerance, error_percent, conservative, offsets);
+    let offset = offset?;
+    let left = offset.max(0) as usize;
+    let right = (-offset).max(0) as usize;
+    let n = (a.len()-left).min(b.len()-right);
+    // Adapter overhangs can hide a tandem repeat in whole-read complexity
+    // checks. Apply the same test to the proposed rescued overlap itself.
+    let x = &a[left..left+n];
+    let y = &b[right..right+n];
+    (!(1..=6).any(|p| nearly_periodic(x,p) && nearly_periodic(y,p))).then_some(offset)
+}
 
-        let mut merged = false;
-        for j in 0..2 {
-            if j + seed_length > read2_len {
-                break;
-            }
-            find_subseq_rev(blk1.get(r1.seq), &rc_buf[j..j + seed_length], &mut match_pos);
-            if match_pos.is_empty() {
-                continue;
-            }
-            for k in 0..match_pos.len() {
-                let pos = match_pos[k];
-                if pos == -1i16 || pos < j as i16 {
-                    continue;
-                }
-                let pos_usize = pos as usize;
-                let overlapping_len = read1_len - pos_usize + j;
-                if overlapping_len >= read2_len {
-                    continue;
-                }
-                // Overlap acceptance uses the same "at most `error_tolerance`
-                // edits" rule as adapter matching. The previous block-aligner
-                // score threshold was stricter than the flag name implies: with
-                // match +1 / mismatch -1, `d` mismatches score `len - 2d`, so
-                // requiring `score > len - et` admits fewer than `et / 2` of
-                // them — at the default `et = 1`, only exact overlaps merged.
-                if bounded_edit_distance(
-                    &blk1.get(r1.seq)[pos_usize - j..],
-                    &rc_buf[..overlapping_len],
-                    error_tolerance as usize,
-                )
-                .is_some()
-                {
-                    let (seq_new, qual_new) = merge_pe_by_qual(
-                        blk1.get(r1.seq),
-                        &rc_buf,
-                        blk1.get(r1.qual),
-                        &qual_rev,
-                        pos_usize - j,
-                    );
-                    let mut name = Vec::new();
-                    let raw = blk1.get(r1.name);
-                    name.extend_from_slice(&raw[..trim_end_len(raw)]);
-                    name.extend_from_slice(b" merged");
+fn collect_merge_offsets(a: &[u8], b: &[u8], seed: usize, j: usize, offsets: &mut Vec<isize>) {
+    let finder = memchr::memmem::Finder::new(&b[j..j + seed]);
+    let mut start = 0;
+    while let Some(relative) = finder.find(&a[start..]) {
+        let pos = start + relative;
+        offsets.push(pos as isize - j as isize);
+        // A bordered seed can occur again before the previous hit ends.
+        start = pos + 1;
+    }
+}
 
-                    let name_span = blk1.intern(&name);
-                    let seq_span = blk1.intern(&seq_new);
-                    let qual_span = blk1.intern(&qual_new);
-                    blk1.recs[i].name = name_span;
-                    blk1.recs[i].seq = seq_span;
-                    blk1.recs[i].qual = qual_span;
-
-                    // An emptied mate-2 record is the "this pair was merged" marker.
-                    blk2.recs[i] = Rec::default();
-                    merged = true;
-                    break;
-                }
-            }
-            if merged {
-                break;
-            }
+fn assess_merge_offsets(
+    a: &[u8], b: &[u8], seed: usize, tolerance: u8, error_percent: u8,
+    conservative: bool, offsets: &mut Vec<isize>,
+) -> (Option<isize>, bool) {
+    // A periodic mate can generate hundreds of redundant seed hits. Check
+    // that case before verifying offsets, but defer the common sparse case.
+    let many_hits = offsets.len() >= 32;
+    let repetitive = || a.len().min(b.len()) >= 32 &&
+        (1..=6).any(|p| nearly_periodic(a, p) && nearly_periodic(b, p));
+    if many_hits && repetitive() {
+        return (None, false);
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut best = None;
+    let mut longest = 0;
+    let mut runner = 0;
+    for &offset in offsets.iter() {
+        let left = offset.max(0) as usize;
+        let right = (-offset).max(0) as usize;
+        let len = (a.len() - left).min(b.len() - right);
+        let overhang = right > 0 || left + b.len() < a.len();
+        if len < seed || (overhang && len < 24) {
+            continue;
+        }
+        let overlap = &a[left..left + len];
+        let budget = (tolerance as usize).max(len * error_percent as usize / 100);
+        let mate = &b[right..right + len]; // reverse_complement_into emits only A/C/G/T/N
+        let mismatches = if overlap == mate && !mate.contains(&b'N') {
+            0
+        } else {
+            overlap.iter().zip(mate).filter(|(x, y)| x != y || !b"ACGT".contains(x))
+                .take(budget + 1).count()
+        };
+        if mismatches > budget || len.saturating_sub(3 * mismatches) < 8 {
+            continue;
+        }
+        if conservative && !overhang && len < 24 &&
+            !readthrough::unlikely_random_overlap(&a[..left], &b[right+len..], len, mismatches) {
+            continue;
+        }
+        // A short-period tandem repeat alone cannot establish placement.
+        let context = &a[left.saturating_sub(12)..(left + len + 12).min(a.len())];
+        if (1..=4.min(len / 2)).any(|p| context[p..] == context[..context.len() - p]) {
+            continue;
+        }
+        if len > longest {
+            runner = longest;
+            longest = len;
+            best = Some(offset);
+        } else {
+            runner = runner.max(len);
         }
     }
+    // Reject noisy tandem repeats only when a placement would otherwise be
+    // accepted. Unrelated mates usually have no supported placement.
+    if (runner > 0 && longest - runner <= tolerance as usize) ||
+        (best.is_some() && !many_hits && repetitive()) {
+        (None, false)
+    } else {
+        (best, best.is_none())
+    }
+}
+
+fn nearly_periodic(seq: &[u8], period: usize) -> bool {
+    let compared = seq.len() - period;
+    let differs = |i: usize| seq[i] != seq[i + period];
+    // Test two short windows before scanning an entire repetitive mate.
+    let (left, right) = (&seq[..compared], &seq[period..]);
+    if !readthrough::anchor_matches::<false>(left, right)
+        && !readthrough::anchor_matches::<false>(&left[compared-12..], &right[compared-12..]) {
+        return false;
+    }
+    (0..compared).filter(|&i| differs(i)).nth(compared / 8).is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +716,13 @@ fn nearest_index(region: &[u8], indexes: &[(Vec<u8>, NameId, SeqMatcher)], budge
     winner
 }
 
+#[derive(Clone, Copy)]
+enum PairedTrim {
+    Boundary(usize),
+    NoSupport,
+    Unavailable,
+}
+
 fn classify_block(
     refs: &Refs,
     index_map_bool: bool,
@@ -572,7 +737,8 @@ fn classify_block(
     // Per-read anchored adapter ids resolved elsewhere (the GPU kernel), or
     // `None` to resolve them here.
     precomputed: Option<&[(NameId, bool)]>,
-    pair_boundaries: &[Option<usize>],
+    pair_boundaries: &[PairedTrim],
+    mate_poly_ends: &[Option<usize>],
 ) {
     cls_out.clear();
     cls_out.reserve(blk.recs.len());
@@ -742,8 +908,8 @@ fn classify_block(
 
         // 3' adapter
         let mut found3 = false;
-        if let Some(&Some(end)) = pair_boundaries.get(i) {
-            right_trim_pos = end;
+        if let Some(&PairedTrim::Boundary(end)) = pair_boundaries.get(i) {
+            right_trim_pos = end.min(read_len);
             found3 = end < read_len;
         } else if let Some(panel) = &refs.three_panel {
             let seq = blk.get(rec.seq);
@@ -762,11 +928,11 @@ fn classify_block(
                     }
                 }
             }
-        } else if refs.three_artificial_len > 0 && read_len > seed_len {
+        } else if refs.three_artificial_len > 0 && read_len >= seed_len {
             let mut best_d = usize::MAX;
             let mut done = false;
             for j in 0..1 + et {
-                if read_len <= seed_len + j {
+                if read_len < seed_len + j {
                     continue;
                 }
                 let seed = &blk.get(rec.seq)[read_len - seed_len - j..read_len - j];
@@ -781,22 +947,42 @@ fn classify_block(
                     let overlapping_len = pos + seed_len + j;
                     if overlapping_len >= seed_len
                         && overlapping_len <= art_seq.len()
-                        && read_len > seed_len + j + pos
+                        && read_len >= overlapping_len
                     {
                         // reference and query must both be `overlapping_len` long:
                         // `pos` is already counted inside overlapping_len, adding it again
                         // leaves a `pos`-base overhang that the alignment would pay for
                         let cand = &blk.get(rec.seq)[read_len - seed_len - j - pos..];
+                        // Removing every base requires the entire declared adapter,
+                        // matched exactly, without contradicting the mate evidence.
+                        if overlapping_len == read_len
+                            && (cand != art_seq.as_slice()
+                                || matches!(pair_boundaries.get(i), Some(PairedTrim::NoSupport)))
+                        {
+                            continue;
+                        }
+                        // A very short terminal match is common in clean DNA.
+                        // For comparable paired reads with declared adapters, accept it
+                        // only on the mate-supported path above.
+                        if matches!(pair_boundaries.get(i), Some(PairedTrim::NoSupport))
+                            && overlapping_len < 8 && read_len >= 24 {
+                            continue;
+                        }
                         if let Some(d) = bounded_edit_distance(&art_seq[0..overlapping_len], cand, et)
                         {
-                            if d < best_d {
+                            #[cfg(feature="experimental-short-mismatch")]
+                            if matches!(pair_boundaries.get(i), Some(PairedTrim::Unavailable))
+                                && read_len >= 24 && overlapping_len < 8 && d > 0 { continue; }
+                            if matches!(pair_boundaries.get(i), Some(PairedTrim::NoSupport))
+                                && overlapping_len.saturating_sub(2*d) < 12 { continue; }
+                            let trim_pos = read_len - overlapping_len;
+                            // Repeated seeds can match several exact adapter prefixes.
+                            // Keep the longest exact overlap at this seed offset.
+                            if d < best_d || (d == 0 && trim_pos < right_trim_pos) {
                                 best_d = d;
                                 found3 = true;
-                                right_trim_pos = read_len - seed_len - j - pos;
-                                if d == 0 {
-                                    done = true;
-                                    break;
-                                }
+                                right_trim_pos = trim_pos;
+                                done = d == 0;
                             }
                         }
                     }
@@ -867,6 +1053,8 @@ fn classify_block(
                 blk.get(rec_now.seq),
                 blk.get(rec_now.qual),
                 trim_config,
+                mate_poly_ends.get(i).copied().flatten()
+                    .filter(|_| right_trim_pos == read_len).and_then(|e| e.checked_sub(left_trim_pos)),
             );
             match result {
                 Some((ltrim, rtrim_end)) => {
@@ -1104,6 +1292,11 @@ fn process_pair(
             &mut blk2,
             align_config.seed_len,
             align_config.error_tolerance,
+            input_config.merge_error_percent,
+            input_config.merge_conservative,
+            if input_config.merge_short_inserts && refs.three_panel.is_none() && refs.three_index_map.is_empty() {
+                &refs.three_seq_by_id
+            } else { &[] },
         );
     }
     let merged: Vec<bool> = if pe && input_config.merge_pe {
@@ -1126,14 +1319,35 @@ fn process_pair(
     #[cfg(not(feature = "gpu"))]
     let pre1: Option<&[(NameId, bool)]> = None;
 
-    let pair_boundaries: Vec<_> = if pe && !input_config.merge_pe && refs.three_artificial_len > 0
+    let pair_boundaries: Vec<_> = if pe && refs.three_artificial_len > 0
         && refs.three_panel.is_none() && refs.three_index_map.is_empty() {
         let max_tail = refs.three_seq_by_id.iter().flatten().map(Vec::len).max().unwrap_or(0).min(48);
-        blk1.recs.iter().zip(&blk2.recs).map(|(a, b)| {
-            readthrough::boundary(blk1.get(a.seq), blk2.get(b.seq), max_tail,
-                &refs.three_seq_by_id)
+        blk1.recs.iter().zip(&blk2.recs).enumerate().map(|(i, (a, b))| {
+            // The consensus already ends at the R2 5' coordinate. An unmerged
+            // pair still supplies ordinary physical evidence for read-through.
+            if merged.get(i) == Some(&true) {
+                return PairedTrim::Boundary(a.seq.len as usize);
+            }
+            let (left,right) = (blk1.get(a.seq), blk2.get(b.seq));
+            match readthrough::boundary(left,right,max_tail,&refs.three_seq_by_id) {
+                Some(end) => PairedTrim::Boundary(end),
+                // A tested pair with no supported boundary is not missing evidence
+                // merely because the mates have different lengths.
+                #[cfg(feature = "experimental-asymmetric-guard")]
+                None if left.len().min(right.len()) >= 24 => PairedTrim::NoSupport,
+                None if left.len() == right.len() && left.len() >= 24 => PairedTrim::NoSupport,
+                None => PairedTrim::Unavailable,
+            }
         }).collect()
     } else { Vec::new() };
+
+    let (poly1, poly2): (Vec<_>, Vec<_>) = if pe && trim_config.poly_mate {
+        blk1.recs.iter().zip(&blk2.recs).map(|(a,b)| {
+            let (s1,q1) = (blk1.get(a.seq),blk1.get(a.qual));
+            let (s2,q2) = (blk2.get(b.seq),blk2.get(b.qual));
+            (mate_poly_end(s1,q1,s2,q2,trim_config),mate_poly_end(s2,q2,s1,q1,trim_config))
+        }).unzip()
+    } else { (Vec::new(), Vec::new()) };
 
     st.ext.clear();
     classify_block(
@@ -1149,6 +1363,7 @@ fn process_pair(
         &mut st.ambiguous_hits,
         pre1,
         &pair_boundaries,
+        &poly1,
     );
 
     if pe {
@@ -1182,6 +1397,7 @@ fn process_pair(
             &mut st.ambiguous_hits,
             pre2,
             &pair_boundaries,
+            &poly2,
         );
 
         for i in 0..st.cls1.len() {
@@ -1194,10 +1410,7 @@ fn process_pair(
                 st.out
                     .push_record(files.id(cls, VAR_MERGED), &blk1, &blk1.recs[i]);
             } else {
-                st.out
-                    .push_record(files.id(cls, VAR_MATE1), &blk1, &blk1.recs[i]);
-                st.out
-                    .push_record(files.id(cls, VAR_MATE2), &blk2, &blk2.recs[i]);
+                st.out.push_pair([files.id(cls, VAR_MATE1), files.id(cls, VAR_MATE2)], &blk1, &blk2, i);
             }
         }
     } else {
@@ -1631,6 +1844,7 @@ fn pretrain(
         &mut 0,
         None,
         &[],
+        &[],
     );
 
     if !input_config.pe2_fastq.is_empty() && Path::new(&input_config.pe2_fastq).exists() {
@@ -1647,6 +1861,7 @@ fn pretrain(
             lowquality_id,
             &mut 0,
             None,
+            &[],
             &[],
         );
     }
@@ -1771,6 +1986,7 @@ fn seg_pe(
 
     let mut channels = Vec::new();
     let mut handles = Vec::new();
+    let paired_flush = pe2_exists.then(|| Arc::new(std::sync::Mutex::new(())));
     for _ in 0..num_threads {
         let refs = Arc::clone(&refs);
         let files = Arc::clone(&files);
@@ -1779,6 +1995,7 @@ fn seg_pe(
         channels.push(tx);
 
         let writer_txs = writer_txs.clone();
+        let paired_flush = paired_flush.clone();
         let ambiguous_total = Arc::clone(&ambiguous_total);
         let dev = dev.clone_handle();
         let trim_config = trim_config.clone();
@@ -1790,7 +2007,7 @@ fn seg_pe(
                 cls1: Vec::with_capacity(reads_per_unit),
                 cls2: Vec::with_capacity(reads_per_unit),
                 ext: HashMap::new(),
-                out: OutBufs::new(n_files, writer_txs, &mem),
+                out: OutBufs::new(n_files, writer_txs, &mem, paired_flush),
                 ambiguous_hits: 0,
                 #[cfg(feature = "gpu")]
                 gpu_packed: Vec::new(),
@@ -1971,6 +2188,67 @@ fn find_subseq_rev(haystack: &[u8], needle: &[u8], out: &mut Vec<i16>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn short_accidental_overlap_and_substituted_periodic_mates_remain_paired() {
+        let mut scratch = Vec::new();
+        assert_eq!(merge_offset(b"TTCATCGACTCTGCA", b"TCTGCAGACGGTCAT", 6, 1, 0, false, &mut scratch), None);
+        let repeat = b"ACGT".repeat(37);
+        let mut a = repeat.clone();
+        let mut b = repeat;
+        a[16] = b'G';
+        b[47] = b'A';
+        assert_eq!(merge_offset(&a, &b, 6, 1, 5, false, &mut scratch), None);
+    }
+
+    #[test]
+    fn rate_allowance_is_opt_in_and_scales_with_overlap_length() {
+        let mut x = 1284567u32;
+        let a: Vec<_> = (0..100).map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            b"ACGT"[(x >> 30) as usize]
+        }).collect();
+        let mut b = a.clone();
+        for i in [20, 40, 60] { b[i] = if a[i] == b'A' { b'C' } else { b'A' }; }
+        assert_eq!(merge_offset(&a, &b, 6, 1, 0, false, &mut Vec::new()), None);
+        assert_eq!(merge_offset(&a, &b, 6, 1, 5, false, &mut Vec::new()), Some(0));
+    }
+
+    #[test]
+    fn internal_seeds_can_rescue_a_long_overlap_with_errors_in_both_end_seeds() {
+        let a = b"GCATTAGTCAAGTGGAACATGTGATACCGATTTTCACGTGTCAGAGATGGAGCTTCTAGGCAAAGGATAC";
+        let mut b = *a;
+        for i in [3, b.len() - 4] {
+            b[i] = if b[i] == b'A' { b'C' } else { b'A' };
+        }
+        let mut scratch = Vec::new();
+        assert_eq!(merge_offset(a, &b, 6, 1, 0, false, &mut scratch), None);
+        assert_eq!(merge_offset(a, &b, 6, 1, 5, false, &mut scratch), Some(0));
+    }
+
+    #[test]
+    fn overlapping_seed_hits_include_the_terminal_placement() {
+        let left = b"TCGCGTAATCTGATCTGATC";
+        let right = b"ATCTGATCCGTAATCGGCGT";
+        assert_eq!(merge_offset(left, right, 8, 0, 0, false, &mut Vec::new()), Some(12));
+    }
+
+    #[test]
+    fn overlapping_mates_and_shared_output() {
+        let refs=Interner::new();
+        let files=OutputFiles::build(&refs,"R1","R2");
+        assert_eq!(files.id(NAME_NONE, VAR_MATE1), files.id(NAME_NONE, VAR_MERGED));
+        assert_ne!(files.id(NAME_NONE, VAR_MATE1), files.id(NAME_NONE, VAR_MATE2));
+        let seq=b"ACGTCCTACTGAGCTAGGTCGCTAACTGCA";
+        let mut scratch=Vec::new();
+        assert_eq!(merge_offset(seq,seq,8,0,0,false,&mut scratch),Some(0));
+        let left=[seq.as_slice(),b"AGAT"].concat();
+        let right=[b"CCAA",seq.as_slice()].concat();
+        assert_eq!(merge_offset(&left,&right,8,0,0,false,&mut scratch),Some(-4));
+        assert_eq!(merge_offset(b"ACGTACGTACGTACGT",b"ACGTACGTACGTACGT",8,0,0,false,&mut scratch),None);
+        let (s,q)=merge_pe_by_qual(b"AC",b"GT",b"!I",b"I!",0);
+        assert_eq!((s,q),(b"GC".to_vec(),b"II".to_vec()));
+    }
+
     /// `find_subseq_rev` replaced a per-call `Regex`; it has to agree with the
     /// matcher it replaced, including the non-overlapping and reversed-order
     /// conventions the callers rely on.
@@ -2012,6 +2290,19 @@ fn main() {
     }
 
     let mut args = Args::parse();
+    if (args.poly_unresolved != PolyUnresolved::Single && args.poly_trim == 0)
+        || (matches!(args.poly_unresolved, PolyUnresolved::Keep | PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition) && !args.poly_mate) {
+        eprintln!("--poly-unresolved requires --poly-trim; keep and quality policies additionally require --poly-mate");
+        std::process::exit(1);
+    }
+    if args.poly_mate && (args.poly_trim == 0 || args.pe2_fastq.is_empty()) {
+        eprintln!("--poly-mate requires a positive --poly-trim and paired FASTQ");
+        std::process::exit(1);
+    }
+    if args.qual_window > 0 && args.qual_trim == 0 || args.poly_interrupted && args.poly_trim == 0 {
+        eprintln!("--qual-window requires a positive --qual-trim, and --poly-interrupted requires a positive --poly-trim");
+        std::process::exit(1);
+    }
     if !(0.0..=8.0).contains(&args.min_complexity) || args.min_mean_q > 93 {
         eprintln!("invalid QC threshold"); std::process::exit(1);
     }
@@ -2041,6 +2332,9 @@ fn main() {
         batch: args.batch,
         train: args.train,
         merge_pe: args.merge_pe,
+        merge_error_percent: args.merge_error_percent,
+        merge_conservative: args.merge_conservative,
+        merge_short_inserts: args.merge_short_inserts,
         max_mem: args.max_mem,
     };
 
@@ -2078,6 +2372,10 @@ fn main() {
     }
     let trim_config = TrimConfig {
         qual_trim: args.qual_trim,
+        qual_window: args.qual_window,
+        poly_interrupted: args.poly_interrupted,
+        poly_mate: args.poly_mate,
+        poly_unresolved: args.poly_unresolved,
         n_trim: args.n_trim,
         length_offset: args.length_offset,
         ascii_offset: args.quality_ascii_offset,

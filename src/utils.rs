@@ -660,13 +660,7 @@ pub fn regrex_sarch(seq: &[u8], pattern: &[u8]) -> Vec<i16> {
 }
 
 
-#[inline]
-fn ascii_to_decimal(c: u8) -> u8 {
-    c.wrapping_sub(33)
-}
-
-/// Merge an overlapping pair, keeping whichever mate carries the higher summed
-/// quality over the overlap. Returns the merged sequence and quality.
+/// Merge an overlapping pair, keeping the higher-quality base at each position. Returns the merged sequence and quality.
 #[allow(dead_code)]
 pub fn merge_pe_by_qual(
     seq1: &[u8],
@@ -675,24 +669,30 @@ pub fn merge_pe_by_qual(
     qual2: &[u8],
     pos1: usize,
 ) -> (Vec<u8>, Vec<u8>) {
-    let overlap_len = qual1.len() - pos1;
-    let q1: Vec<u8> = qual1[pos1..].iter().map(|&c| ascii_to_decimal(c)).collect();
-    let q2: Vec<u8> = qual2[..overlap_len].iter().map(|&c| ascii_to_decimal(c)).collect();
-
-    let mut merge_seq = Vec::with_capacity(seq1.len() + seq2.len());
-    let mut merge_qual = Vec::with_capacity(qual1.len() + qual2.len());
-    if q1 > q2 {
-        merge_seq.extend_from_slice(seq1);
-        merge_seq.extend_from_slice(&seq2[overlap_len..]);
-        merge_qual.extend_from_slice(qual1);
-        merge_qual.extend_from_slice(&qual2[overlap_len..]);
-    } else {
-        merge_seq.extend_from_slice(&seq1[..pos1]);
-        merge_seq.extend_from_slice(seq2);
-        merge_qual.extend_from_slice(&qual1[..pos1]);
-        merge_qual.extend_from_slice(qual2);
+    let overlap = seq1.len() - pos1;
+    let mut seq = Vec::with_capacity(pos1 + seq2.len());
+    let mut qual = Vec::with_capacity(pos1 + seq2.len());
+    seq.extend_from_slice(&seq1[..pos1]);
+    qual.extend_from_slice(&qual1[..pos1]);
+    // Every quality tie selects R2, including at a base disagreement.
+    if qual1[pos1..] == qual2[..overlap] {
+        seq.extend_from_slice(seq2);
+        qual.extend_from_slice(qual2);
+        return (seq, qual);
     }
-    (merge_seq, merge_qual)
+    for j in 0..overlap {
+        let i = pos1 + j;
+        let (base, q) = if qual1[i] > qual2[j] {
+            (seq1[i], qual1[i])
+        } else {
+            (seq2[j], qual2[j])
+        };
+        seq.push(base);
+        qual.push(q);
+    }
+    seq.extend_from_slice(&seq2[overlap..]);
+    qual.extend_from_slice(&qual2[overlap..]);
+    (seq, qual)
 }
 
 /// Parse a FASTA file into `(id, sequence)` records.
@@ -764,9 +764,16 @@ pub fn readfa_to_id_btreemap(fa_file: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 // 集中管理所有修剪和质控参数
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolyUnresolved { Single, Trim, Keep, QualityPrefix, QualityTransition }
+
 #[derive(Clone, Debug)]
 pub struct TrimConfig {
     pub qual_trim: u8,
+    pub qual_window: usize,
+    pub poly_interrupted: bool,
+    pub poly_mate: bool,
+    pub poly_unresolved: PolyUnresolved,
     pub n_trim: bool,
     pub length_offset: usize,
     pub ascii_offset: u8,
@@ -799,6 +806,9 @@ pub struct InputConfig {
     pub pe2_fastq: String,
     pub outdir: String,
     pub merge_pe: bool,
+    pub merge_error_percent: u8,
+    pub merge_conservative: bool,
+    pub merge_short_inserts: bool,
     pub num_threads: usize,
     pub batch: u32,
     pub train: usize,
@@ -936,24 +946,227 @@ pub trait LowQualityControlTrait {
     ///
     /// Returning offsets instead of freshly built strings lets the caller narrow
     /// the existing spans in place.
-    fn trim_low_quality(&self, seq: &[u8], qual: &[u8], trim_config: &TrimConfig)
+    fn trim_low_quality(&self, seq: &[u8], qual: &[u8], trim_config: &TrimConfig, mate_end: Option<usize>)
         -> Option<(usize, usize)>;
 }
 
 pub struct LowQualityControlTrimmer;
+
+fn terminal_poly(mut bases: impl Iterator<Item = u8>, minimum: usize, bridge: bool) -> usize {
+    let Some(base) = bases.next().map(|b| b.to_ascii_uppercase()).filter(|&b| is_acgt(b)) else {
+        return 0;
+    };
+    let mut run = 1;
+    for b in bases.by_ref() {
+        if b.to_ascii_uppercase() == base {
+            run += 1;
+            continue;
+        }
+        // Once the outer run qualifies on its own, require stronger evidence
+        // before crossing a possible template boundary.
+        if bridge && is_acgt(b.to_ascii_uppercase()) {
+            let inner = bases.take_while(|b| b.to_ascii_uppercase() == base).count();
+            let min_inner = if run >= minimum { 3 } else { 1 };
+            if inner >= min_inner && run + inner >= minimum {
+                return run + inner + 1;
+            }
+        }
+        break;
+    }
+    if run >= minimum { run } else { 0 }
+}
+
+fn quality_prefix(qualities: &[u8], width: usize, cutoff: u8, offset: u8) -> usize {
+    if width == 0 || width > qualities.len() { return qualities.len(); }
+    let q = |value: u8| u64::from(value.saturating_sub(offset));
+    let mut sum: u64 = qualities[..width].iter().map(|&value| q(value)).sum();
+    let threshold = width as u64 * u64::from(cutoff);
+    for start in 0..=qualities.len() - width {
+        let end = start + width;
+        if sum < threshold {
+            // Leading high-quality bases of the first failing window can be
+            // retained up to the first subthreshold call.
+            return start + qualities[start..end].iter().take_while(|&&b| q(b) >= u64::from(cutoff)).count();
+        }
+        if end < qualities.len() { sum = sum - q(qualities[start]) + q(qualities[end]); }
+    }
+    qualities.len()
+}
+
+fn poly_candidate(seq: &[u8], min: usize, interrupted: bool) -> Option<(usize,usize)> {
+    let base = seq.last()?.to_ascii_uppercase();
+    if !is_acgt(base) { return None; }
+    let outer = seq.iter().rev().take_while(|b| b.to_ascii_uppercase() == base).count();
+    let mut span = outer;
+    if interrupted && outer < seq.len() && is_acgt(seq[seq.len() - outer - 1]) {
+        let inner = seq[..seq.len() - outer - 1].iter().rev()
+            .take_while(|b| b.to_ascii_uppercase() == base).count();
+        if inner > 0 && inner + outer >= min { span += inner + 1; }
+    }
+    (span >= min).then_some((span,outer))
+}
+
+/// Extend an unresolved 3-prime G boundary through its leading Q20 bases.
+fn quality_g_cut(seq: &[u8], qual: &[u8], cut: usize, cfg: &TrimConfig) -> usize {
+    if !matches!(cfg.poly_unresolved, PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition)
+        || cut >= seq.len() || !cfg.poly_mate || !seq.last().is_some_and(|b| b.eq_ignore_ascii_case(&b'G')) {
+        return cut;
+    }
+    let span = seq.iter().rev().take_while(|b| b.eq_ignore_ascii_case(&b'G')).count();
+    if span < cfg.poly_trim.unwrap_or(usize::MAX) { return cut; }
+    let start = seq.len() - span;
+    match qual[start..].iter().position(|q| q.saturating_sub(cfg.ascii_offset) < 20) {
+        Some(n) => cut.max(start + n),
+        None if cfg.poly_unresolved == PolyUnresolved::QualityPrefix => seq.len(),
+        None => cut,
+    }
+}
+
+/// Return an end coordinate in the original read when the opposite mate
+/// places the 36 bases before a candidate and supports a tail boundary.
+pub fn mate_poly_end(seq: &[u8], qual: &[u8], mate: &[u8], mq: &[u8], cfg: &TrimConfig) -> Option<usize> {
+    const BODY: usize = 36;
+    const SEED: usize = 8;
+    let (span,outer) = poly_candidate(seq,cfg.poly_trim?,cfg.poly_interrupted)?;
+    if seq.len() - span < BODY || mate.len() < BODY { return None; }
+    let start = seq.len() - span;
+    let body = start - BODY;
+    let mut found = None;
+    let mut hits = 0;
+    for seed_pos in (body..=start-SEED).step_by(7) {
+        let mut seed = [0u8; SEED];
+        for (dest, b) in seed.iter_mut().zip(seq[seed_pos..seed_pos + SEED].iter().rev()) {
+            *dest = complement_base(b.to_ascii_uppercase());
+        }
+        for (j, window) in mate.windows(SEED).enumerate() {
+            if !window.eq_ignore_ascii_case(&seed) { continue; }
+            hits += 1;
+            if hits > 32 { return None; }
+            let sum = j + SEED - 1 + seed_pos;
+            if found == Some(sum) || sum < start - 1 || sum - body >= mate.len() { continue; }
+            let mut compared = 0;
+            let mut errors = 0;
+            let mut bases = 0u8;
+            let mut score = 0;
+            for i in body..start {
+                let m = sum - i;
+                let b = seq[i].to_ascii_uppercase();
+                let q = qual[i].min(mq[m]).saturating_sub(cfg.ascii_offset);
+                if q < 8 || !is_acgt(b) || !is_acgt(mate[m]) { continue; }
+                compared += 1;
+                let agrees = b == complement_base(mate[m].to_ascii_uppercase());
+                errors += usize::from(!agrees);
+                score += if agrees { 3 } else if q >= 20 { -8 } else { -4 };
+                bases |= 1 << ((b >> 1) & 3);
+            }
+            if compared >= 28 && errors <= 6 && score >= 58 && bases.count_ones() >= 3 {
+                if found.is_some() { return None; }
+                found = Some(sum);
+            }
+        }
+    }
+    let sum = found?;
+    let covered = seq.len().min(sum + 1);
+    if covered <= start { return None; }
+    let outer_start = seq.len()-outer;
+    let mut support = 0i64;
+    let mut best = 0;
+    let mut cut = start;
+    let mut usable = 0;
+    let mut conflicts = 0;
+    let mut conflicts_before_cut = 0;
+    for i in start..covered {
+        let j = sum-i;
+        let q = mq[j].saturating_sub(cfg.ascii_offset);
+        if q < 8 || !is_acgt(mate[j]) { continue; }
+        usable += 1;
+        if seq[i].to_ascii_uppercase() == complement_base(mate[j].to_ascii_uppercase()) {
+            support += 3;
+        } else {
+            conflicts += 1;
+            support -= if q >= 20 { 8 } else { 4 };
+        }
+        // Prefer a boundary observed in the read to a cut inside a run.
+        // An interrupting non-poly base with corroboration is a useful
+        // boundary cue and must not count toward the compatible pure prefix.
+        let penalty = if i+1 == outer_start { 0 } else { 7 };
+        if support - penalty > best {
+            best = support - penalty;
+            cut = i+1;
+            conflicts_before_cut = conflicts;
+        }
+    }
+    if usable >= 8 && support >= 16 && support + 9 >= best && usable * 5 >= (covered-start)*4 {
+        return Some(if cfg.poly_unresolved == PolyUnresolved::Keep { seq.len() } else { quality_g_cut(seq,qual,covered,cfg) });
+    }
+    if conflicts - conflicts_before_cut >= 3 && best - support >= 10 { return Some(cut); }
+    None
+}
 
 #[cfg(test)]
 mod qc_tests {
     use super::*;
     #[test]
     fn qc_zero_minimum_long_tails_and_empty_inserts() {
-        let cfg=TrimConfig { qual_trim:20, n_trim:true, poly_trim:None, length_offset:0,
+        let cfg=TrimConfig { qual_trim:20, qual_window:0, poly_interrupted:false, poly_mate:false, poly_unresolved:PolyUnresolved::Single, n_trim:true, poly_trim:None, length_offset:0,
             ascii_offset:33,trim_name:true,trim_bool:true,min_mean_q:25,min_complexity:0.,discard_failed:true };
         let trimmer=LowQualityControlTrimmer;
-        assert_eq!(trimmer.trim_low_quality(b"",b"",&cfg),None);
-        assert_eq!(trimmer.trim_low_quality(&[b'A';1024],&[b'!';1024],&cfg),None);
-        assert_eq!(trimmer.trim_low_quality(b"NACGTN",b"!IIII!",&cfg),Some((1,5)));
-        assert_eq!(trimmer.trim_low_quality(b"ACGT",b"I!!I",&cfg),None);
+        assert_eq!(trimmer.trim_low_quality(b"",b"",&cfg,None),None);
+        assert_eq!(trimmer.trim_low_quality(&[b'A';1024],&[b'!';1024],&cfg,None),None);
+        assert_eq!(trimmer.trim_low_quality(b"NACGTN",b"!IIII!",&cfg,None),Some((1,5)));
+        assert_eq!(trimmer.trim_low_quality(b"ACGT",b"I!!I",&cfg,None),None);
+    }
+
+    #[test]
+    fn substituted_poly_and_internal_quality() {
+        let run = |s: &[u8], enabled| terminal_poly(s.iter().copied(), 10, enabled);
+        assert_eq!(run(b"AAAAAAACAAAAAAATC", true), 15);
+        assert_eq!(run(b"AAAAAAACAAAAAAATC", false), 0);
+        assert_eq!(run(b"aaaaaaaaaaCaaaaaa", true), 17);
+        assert_eq!(run(b"aaaaaaaaaaCaaT", true), 10);
+        assert_eq!(run(b"AAAAAAANAAAAAAATC", true), 0);
+        assert_eq!(run(b"AACAAAAAAAA", true), 11);
+        assert_eq!(quality_prefix(b"IIII!!!!IIII", 4, 20, 33), 4);
+        assert_eq!(quality_prefix(b"II!!", 4, 20, 33), 4);
+        assert_eq!(quality_prefix(b"!!", 4, 20, 33), 2);
+    }
+
+    #[test]
+    fn mate_evidence_for_natural_and_artificial_ends() {
+        let cfg = TrimConfig { qual_trim: 0, qual_window: 0, poly_interrupted: true, poly_mate: true, poly_unresolved:PolyUnresolved::Single,
+            n_trim: false, poly_trim: Some(10), length_offset: 0, ascii_offset: 33, trim_name: false,
+            trim_bool: true, min_mean_q: 0, min_complexity: 0., discard_failed: false };
+        let body = b"ACTGTAGCAGCTGATCTACTGCAAAGGTTCTATCCGAAGTC";
+        let seq = [body.as_slice(), b"GGGGGGGAGGGGGGG"].concat();
+        let high = vec![b'I';seq.len()];
+        let mate = reverse_complement(&seq);
+        assert_eq!(mate_poly_end(&seq,&high,&mate,&high,&cfg), Some(seq.len()));
+        let mut one_error = mate.clone();
+        one_error[5] = b'A';
+        assert_eq!(mate_poly_end(&seq,&high,&one_error,&high,&cfg), Some(seq.len()));
+        let q10 = vec![b'+';mate.len()];
+        assert_eq!(mate_poly_end(&seq,&high,&mate,&q10,&cfg),Some(seq.len()));
+        assert_eq!(poly_candidate(b"TTCAAGAAAAAAAAAAAA",10,true),Some((15,12)));
+        let biological = [body.as_slice(), b"GGGTCCTAACTAGAT"].concat();
+        let mate = reverse_complement(&biological);
+        assert_eq!(mate_poly_end(&seq,&high,&mate,&high,&cfg), Some(body.len()+3));
+        assert_eq!(mate_poly_end(&seq,&high,&mate,&vec![b'!';mate.len()],&cfg), None);
+        let repeated = [mate.as_slice(),mate.as_slice()].concat();
+        assert_eq!(mate_poly_end(&seq,&high,&repeated,&vec![b'I';repeated.len()],&cfg),None);
+        let seq = b"TACGTACAAGAAAAAAAAAAAA";
+        let qual = vec![b'I'; seq.len()];
+        let trimmer = LowQualityControlTrimmer;
+        let policy = |p| TrimConfig { poly_unresolved:p, ..cfg.clone() };
+        let g=b"ACGTGGGGGGGGGGGGGGG";
+        let q=[b'I';19];
+        assert_eq!(quality_g_cut(g,&q,4,&policy(PolyUnresolved::QualityPrefix)),19);
+        assert_eq!(quality_g_cut(g,&q,4,&policy(PolyUnresolved::QualityTransition)),4);
+        let mut q=q; q[9]=b'!';
+        assert_eq!(quality_g_cut(g,&q,4,&policy(PolyUnresolved::QualityTransition)),9);
+        assert_eq!(quality_g_cut(g,&q,12,&policy(PolyUnresolved::QualityPrefix)),12);
+
+        assert_eq!(trimmer.trim_low_quality(seq,&qual,&policy(PolyUnresolved::Keep),None),Some((0,seq.len())));
+        assert_eq!(trimmer.trim_low_quality(seq,&qual,&policy(PolyUnresolved::Trim),None),Some((0,seq.len()-15)));
     }
 }
 
@@ -963,6 +1176,7 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
         seq: &[u8],
         qual: &[u8],
         trim_config: &TrimConfig,
+        mate_end: Option<usize>,
     ) -> Option<(usize, usize)> {
         let min_length = trim_config.length_offset;
         let mut left = 0;
@@ -973,15 +1187,26 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
         };
         while left < right && trim_base(left) { left += 1; }
         while left < right && trim_base(right - 1) { right -= 1; }
+        if trim_config.qual_window > 0 {
+            right = left + quality_prefix(&qual[left..right], trim_config.qual_window,
+                                          trim_config.qual_trim, trim_config.ascii_offset);
+        }
         if let Some(run) = trim_config.poly_trim {
-            if let Some(&base) = seq[left..right].last().filter(|b| is_acgt(**b)) {
-                let n = seq[left..right].iter().rev().take_while(|b| **b == base).count();
-                if n >= run { right -= n; }
+            if let Some(end) = mate_end.filter(|&e| right == seq.len() && e >= left && e <= right) {
+                right = end;
+            } else {
+                let tail = &seq[left..right];
+                right -= match trim_config.poly_unresolved {
+                    PolyUnresolved::Single => terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_interrupted),
+                    PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition => {
+                        let n = terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_interrupted);
+                        tail.len()-quality_g_cut(tail,&qual[left..right],tail.len()-n,trim_config)
+                    }
+                    PolyUnresolved::Trim => poly_candidate(tail,run,trim_config.poly_interrupted).map_or(0,|(n,_)|n),
+                    PolyUnresolved::Keep => 0,
+                };
             }
-            if let Some(&base) = seq[left..right].first().filter(|b| is_acgt(**b)) {
-                let n = seq[left..right].iter().take_while(|b| **b == base).count();
-                if n >= run { left += n; }
-            }
+            left += terminal_poly(seq[left..right].iter().copied(), run, trim_config.poly_interrupted);
         }
         if trim_config.min_mean_q > 0 {
             let sum: u64 = qual[left..right].iter().map(|q|u64::from(q.saturating_sub(trim_config.ascii_offset))).sum();

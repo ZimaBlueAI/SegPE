@@ -1,6 +1,6 @@
 [package]
 name = "segpe"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 authors = ["BENM(Binxiao Feng) (c) ZimaBlueAI"]
 rust-version = "1.100.0"
@@ -17,6 +17,10 @@ license = "MIT"
 features = ["simd_avx2"]
 
 [features]
+experimental-udi-neighbors = []
+experimental-asymmetric-guard = []
+experimental-short-mismatch = []
+experimental-partial-mate = []
 default = ["mimalloc"]
 cuda = ["dep:cudarc"]
 # Optional GPU backend. Off by default: it only pays off for adapter sets too
