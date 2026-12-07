@@ -18,6 +18,46 @@ after removing adapters via adapter-index sequences.
 - Multi-threaded, SIMD-accelerated (AVX2 / NEON), with a bounded memory budget.
 - **Sample sheets.** Combine barcodes from R1, R2, I1 and I2, or read synchronized FASTQ from multiple sequencing rounds. Use `segpe inspect` to check which samples are distinguishable with the available reads.
 
+### What changed in 0.2.4
+
+- Trim homopolymers only at the 3′ end with `--poly-trim 10 --poly-end 3prime`. Use `5prime` for the other end or `both` for the default. Mate evidence applies to the 3′ end.
+- Add `--poly-bridge conservative` to cross one substituted base only when the uninterrupted outer run is shorter than the minimum. When the outer run meets the minimum, trimming stops at the interruption. `--poly-bridge aggressive` preserves the behavior of `--poly-interrupted`. Choose the threshold using controls from the same library.
+- `--qual-trim 20` uses Q20 at both ends. Use `--qual-trim 0,20` to trim only the 3′ end. Add `--qual-truncate-window 4` to cut at the first low-quality base in the first failing window. The window uses the 3′ cutoff unless you set `--qual-truncate-q` explicitly. For window-only trimming, use `--qual-truncate-window 4 --qual-truncate-q 20`. `--qual-window` remains an alias.
+
+- Use `--min-length N` for the minimum retained length in either command. The adapter command defaults to 50 bases and `layout` defaults to 1. In the adapter command, `--length-offset` still works.
+- Use `--poly-3prime-fallback single-read` for the standard 3′ trimming rule when mate evidence is unavailable. The previous spelling `--poly-unresolved single` still works. An explicitly supplied R2 must exist. Merging requires paired input and `--merge-error-percent` requires merging to be enabled.
+
+- `--threads N` sets the adapter command worker count. Existing `-n`, `--num-threads` and fastp-style `--thread` are accepted. Both commands accept Cutadapt-style `--minimum-length` as an alias for `--min-length`.
+- For literal 8-base R1 prefix panels in `layout`, `--isolated-phred-rescue strict` (or `acc`, or `TAU,GAMMA,MIN_ANCHOR`) rescues single-substitution reads at word-isolated (`degree == 1`) neighbors using all eight Phred qualities while rejecting ambiguous distance-2 bridge words. Add `--directional-controls controls.tsv` to learn batch-confirmed 1-base aliases from labelled controls, `--auto-readthrough-adapter <ADAPTER>` to self-train directional aliases from 3′ adapter read-through copies in R1 without external controls, or `--auto-satellite` to promote high-confidence unlabelled `degree == 1` variant spikes:
+
+```bash
+# Control-free word-isolated Phred rescue (recommended default)
+segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 \
+    --isolated-phred-rescue strict -o assigned
+
+# Zero-control read-through self-training (falls back cleanly to strict if 0% RT)
+segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 \
+    --isolated-phred-rescue strict --auto-readthrough-adapter AGATCGGAAGAGC -o assigned_rt
+```
+
+  **Mode and term glossary (0.2.4 `layout`):**
+
+  | Mode / Term | CLI Flag | What it means & when to use it |
+  |---|---|---|
+  | `strict` | `--isolated-phred-rescue strict` | **Conservative default (`tau=0.048, gamma=5.0, min_anchor=0`).** Rescues 1-substitution reads only at *panel-isolated* (`deg==1`) words using all 8 Phred scores, blocking distance-2 bridge words (words at Hamming distance 1 from ≥2 barcodes). Keeps cross-sample misclassification (`W`) and unknown false acceptance (`FAR`) tightly bounded (~1.3% FAR) without needing any control TSV. |
+  | `acc` | `--isolated-phred-rescue acc` | **High-recall preset (`tau=0.010, gamma=0.0, min_anchor=0`).** Relaxes the Phred cutoff on `deg==1` words to maximize overall template accuracy while still masking distance-2 bridge words (holding `W` 12× lower than Pheniqs PAMLD `acc`). Suitable when higher recall is preferred over a ~6% unknown FAR. |
+  | `TAU,GAMMA,MIN_ANCHOR` | `--isolated-phred-rescue TAU,GAMMA,MIN_ANCHOR` | **Custom operating point.** `TAU` is the minimum quality-weighted mismatch likelihood ratio; `GAMMA` is the minimum anchor-vs-mismatch quality margin; `MIN_ANCHOR` is the minimum Phred score required on the 7 matching bases. |
+  | `auto-RT` | `--auto-readthrough-adapter <SEQ>` | **Zero-control read-through self-training.** Scans R1 for fragments that read through into the 3′ adapter `<SEQ>`, extracts high-quality barcode copies to learn batch-specific 1-base substitution aliases (Wilson lower-bound + 1-edit chimera guard), and runs a 2nd pass with unknown rejection. Automatically falls back to `strict` when read-through fragments are absent (`0% RT`). |
+  | `auto-satellite` | `--auto-satellite` | **Zero-control unlabelled satellite self-training.** Promotes high-confidence `deg==1` variant spikes without external controls or read-through; best for wide-distance panels (`d_min ≥ 3`) with `0% RT`. Falls back cleanly to `strict` on dense `d_min = 2` panels. |
+  | `directional-controls` | `--directional-controls <TSV>` | **Control-guided directional aliases.** Learns batch-confirmed 1-base substitution aliases from an external labelled control TSV (`sample<TAB>observed_barcode<TAB>quality`) from the same run/chemistry. |
+  | `exact` | `--errors 0` | **Exact-match baseline.** Accepts only exact canonical barcode matches; zero error correction. |
+  | `confirmed` | SegPE 0.2.4 baseline (without Phred rescue) | **Prior confirmed-alias baseline.** Exact lookup plus optional batch-confirmed directional control table (`--directional-controls`), without `deg==1` continuous Phred rescue. Without controls (`confirmed (no ctrl)`), it behaves as exact + basic quality check. |
+  | `prev MLP` | Legacy fixed-panel baseline | **Previous fixed 24-plex MLP model.** Trained offline on a single 24-sample panel; cannot run on unseen panels and suffers high cross-sample misclassification (`W`) under directional chemistry drift. |
+  | `PAMLD strict` / `PAMLD acc` | `pheniqs mux` (competitor) | Validation-matched operating points of Pheniqs 2.1.0 PAMLD used in benchmarks (`strict`: `noise=0.80, conf=0.99`; `acc`: `noise=0.20, conf=0.80`). |
+  | `Bayexer default` / `tuned` | `bayexer.pl` (competitor) | Read-through Naive Bayes Perl classifier (`default`: `-c 0.95 -l 20`; `tuned`: `-c 0.99 -l 50`, or `-l 2` on 1k T7). Lacks an unknown/noise class and exits on `0% RT` data. |
+
+- See the [User and Developer Guide](docs/developer-0.2.4.html) (BMC / Oxford Bioinformatics publication style, ZH/EN) for worked examples, validation-frozen parameter selection, embedded SVG/300-DPI PNG benchmark figures, and source-level algorithm and architecture comparisons.
+
 ### What changed in 0.2.3 (development)
 
 - **Exact dual-index lookup.** `layout --errors 0` automatically uses a direct lookup for eligible fixed-length I1/I2 panels. The full index pair must occur in the sample sheet; two individually valid indexes do not make an unlisted pair valid.
@@ -27,7 +67,7 @@ after removing adapters via adapter-index sequences.
 - **Paired FASTQ output.** In multi-threaded runs, mates in the two output files for a sample are now written in the same order. The order of whole batches can still differ between runs.
 - **Mate overlap.** Merging checks that the overlap has enough informative bases and protects a merged template from a second standalone 3′ adapter trim. For noisy data, `--merge-pe --merge-error-percent 5` permits additional mismatches proportional to the overlap length. Check both true merges and accidental merges before enabling it.
 - **Optional tail trimming.** Add `--poly-interrupted` to `--poly-trim N` for terminal homopolymers interrupted by one substituted base. Genuine homopolymers can look identical. With `--qual-trim Q`, the optional `--qual-window W` also examines internal windows, so a low-quality stretch can cause high-quality sequence downstream to be discarded.
-- **Mate-supported poly trimming.** For unmerged paired reads, add `--poly-mate` to `--poly-trim N`. SegPE checks the 36 bases upstream of a candidate for a unique overlap, then weights agreement and disagreement with the opposite mate by its Phred scores. Strong support can protect a natural 3′ tail. Add `--poly-interrupted` to consider one substitution. When the origin is unresolved, `--poly-unresolved single` (default) applies the single-read rule, `trim` removes the entire candidate, and `keep` retains it. `keep` requires `--poly-mate`; `trim` can also be used with single-end input. These policies apply to the 3′ end.
+- **Mate-supported poly trimming.** For unmerged paired reads, add `--poly-mate` to `--poly-trim N`. SegPE checks the 36 bases upstream of a candidate for a unique overlap, then weights agreement and disagreement with the opposite mate by its Phred scores. Strong support can protect a natural 3′ tail. Add `--poly-interrupted` to consider one substitution. When the origin is unresolved, `--poly-3prime-fallback single-read` (default) applies the single-read rule, `trim` removes the entire candidate, and `keep` retains it. `keep` requires `--poly-mate`; `trim` can also be used with single-end input. These policies apply to the 3′ end.
 - **Protocol-specific barcode correction.** In `layout`, `--substitution-window W` restricts a group of substitutions to a window of W cycles in one barcode segment. Use it only for a validated burst-error profile. For fixed-width inline barcodes with a reproducible rise in quality at the insert, `--indels --errors 2 --boundary-quality-gap 10` requires a unique supported boundary. Uniform qualities provide no boundary evidence in this mode.
 - For paired 5′ inline barcodes with a reliable R1 anchor, `layout --r2-substitution-masks masks.txt` accepts a sample only when R1 matches exactly and a single registered R2 is compatible with the observed substitutions. Each line describes one allowed R2 pattern from 5′ to 3′. For an eight-base barcode, `00000000` allows an exact match and `01110000` allows substitutions at cycles 2–4 together. Include the all-zero line and validate the other patterns on independent controls from the same protocol. Unlisted patterns can lose genuine reads.
 - Add `--r2-mask-reject-unused` when an R2 compatible with a different registered R1 also counts as evidence of an unregistered pair. The stricter rule can reject genuine reads that are indistinguishable from unused combinations.
@@ -68,7 +108,7 @@ recall and unknown acceptance on your own controls before selecting it.
 #### Experimental quality policies for long G tails
 
 For paired-end QC with `--poly-trim 10 --poly-interrupted --poly-mate`, select
-one of the following policies with the existing `--poly-unresolved` option.
+one of the following policies with the `--poly-3prime-fallback` option.
 
 | Policy | Handling of the unresolved 3′ G tail |
 |---|---|
@@ -148,7 +188,7 @@ RUST_LOG=INFO segpe --five-art-fa data/5_art.fa --three-art-fa data/3_art.fa \
 RUST_LOG=INFO segpe --five-art-fa data/5_art.fa --three-art-fa data/3_art.fa \
     --five-idx-fa data/idx.fa \
     --pe1-fastq data/read1.fq.gz --pe2-fastq data/read2.fq.gz \
-    --merge-pe --qual-trim 8 --n-trim --poly-trim 6 --length-offset 50 \
+    --merge-pe --qual-trim 8 --n-trim --poly-trim 6 --min-length 50 \
     -n 16 -o ./output-merged
 ```
 
@@ -189,6 +229,8 @@ segpe inspect --inputs inputs.tsv --samples samples.tsv --errors 1
 segpe layout --inputs inputs.tsv --samples samples.tsv --errors 1 -o output-indexed
 ```
 
+**Library and sequencing support.** HyperSeq uses the inline barcode and primer layout declared in the sample sheet. CygnusBio base-called FASTQ can be processed in one round or as synchronized degenerate rounds. For EM-seq or bisulfite libraries, supply the adapter sequences actually observed in FASTQ. Adapter trimming is supported at the sequence level; kit-specific validation and downstream methylation calling are separate. Registered I1/I2 pairs support UDI demultiplexing, and a fixed-length R1 UMI can be extracted to `umi.tsv`. See the [User and Developer Guide](docs/developer-0.2.4.html#methods).
+
 #### Recommended: exact UDI first, rescue only after validation
 
 For PE, add a row such as `R2<TAB>read2.fastq<TAB>IUPAC` to `inputs.tsv` (use literal tabs). If the sequencer exports I2 reverse-complemented relative to the sample sheet, declare the source as `I2:rc` after checking against known controls. Start with:
@@ -221,7 +263,7 @@ Use a sample sheet describing the intended inline sample prefix/suffix and retai
 segpe layout --inputs inputs.tsv --samples inline-samples.tsv --errors 0 --keep-inline-barcodes -o output-inline
 ```
 
-Without this flag, assigned inline segments are removed. With it, matched R1/R2 inline segments and their qualities remain in output; length, mean quality and complexity filters still inspect only the payload. Do not combine it with `--trim-q`. Output still follows declared orientation and multi-round decoding, so this is not a byte-for-byte passthrough mode. It does not infer spatial coordinates or extract or deduplicate UMIs.
+Without this flag, assigned inline segments are removed. With it, matched R1/R2 inline segments and their qualities remain in output; length, mean quality and complexity filters still inspect only the payload. Do not combine it with `--trim-q`. Output still follows declared orientation and multi-round decoding, so this is not a byte-for-byte passthrough mode. It does not infer spatial coordinates or deduplicate UMIs. Use the separate R1 UMI option to extract a declared tag.
 
 `inspect` checks the declared barcodes for possible collisions. In `layout`, the error allowance applies to all required segments combined. Add `--indels` to allow insertions and deletions. Omit `--samples` to run quality control alone, for example with `--trim-q 15 --min-length 30`. For repeated barcode observations, `--online-cache` can reuse decisions within a run.
 
@@ -259,6 +301,17 @@ The 0.2.2 CPU checks used the same fixtures on both machines. Values below are m
 | Anchored barcode, 20,000 templates | **0.00446** | 0.00451 |
 
 On the 20,000-template fixed-barcode fixture, DGX Spark CUDA took 0.28680 s including startup. Both CPU and CUDA produced 20,000 correct calls.
+
+**0.2.4 single-end barcode & self-training benchmarks.** Evaluated single-core on Linux with all thresholds frozen strictly on validation splits (`strict`: `tau=0.048, gamma=5.0`; `acc`: `tau=0.010, gamma=0.0`) across 9 SE datasets (including ONT PromethION, DNBSEQ-T7, and 4 unseen held-out panels) plus 3 read-through self-training suites:
+
+| Workload (Single-Core) | SegPE 0.2.4 | Competitor | Key Advantage |
+|---|---|---|---|
+| 100k gzip→FASTQ (`new_shifted`, control-free) | `strict`: **26.6 ms** (3.76 M/s), W=34, FAR=1.33% | Pheniqs 2.1.0 PAMLD `strict`: 125.3 ms (0.80 M/s), W=66, FAR=1.41% | **4.7× faster**, 1.9× fewer wrong calls |
+| 300k gzip→FASTQ (`archive300k`, high-recall `acc`) | `acc`: **80.4 ms**, W=232, FAR=6.09% | Pheniqs 2.1.0 PAMLD `acc`: 282.9 ms, W=2,842, FAR=8.40% | **3.5× faster**, **12× fewer** cross-sample wrong calls |
+| 100k 3%-RT self-training (`new_shifted_rt`, zero controls) | `auto-RT`: **57.7 ms**, ACC=89.46%, FAR=**3.79%** | HaisiYi/Bayexer default: 587.3 ms, ACC=82.57%, FAR=83.42% | **10.2× faster**, **22× lower** unknown FAR (0%-RT safe fallback) |
+| 100k unseen `d_min>=3` panel (`heldout_panel_d3`, 0% RT) | `auto-satellite`: **40.2 ms**, ACC=**91.69%**, W=0 | Pheniqs PAMLD `strict`: 121.3 ms, ACC=88.56%, W=0; Bayexer: crashes (`rc=255`) | **+3.1 pp ACC**, **3.0× faster**, zero external controls |
+
+Full benchmark tables, validation Pareto curves, and downloadable SVG / 300-DPI PNG figures are included in the [User and Developer Guide](docs/developer-0.2.4.html#benchmarks).
 
 **0.2.3 development results.** On DGX Spark, a 96-sample synthetic panel of 48,000 PE templates with separate I1 and I2 FASTQs tested the exact lookup end to end. Both builds assigned 32,000 valid pairs and rejected 16,000 negative pairs; all 194 output FASTQs matched the truth set. The single-core median fell from 67.91 to 47.05 ms. A separate 24,000-pair synthetic stress test compares exact matching, Hamming correction and quality-gated UDI rescue; rescue reduced wrong-sample assignments in this fixture but still accepted some low-quality unknown indexes.
 
@@ -322,6 +375,7 @@ An experimental eight-base R1 reviewer is available on this branch. Train a look
 
 ## Documentation
 
+- [User and Developer Guide (HTML, ZH / EN, with publication figures & benchmarks)](docs/developer-0.2.4.html)
 - [Library layouts and sequencing rounds (Chinese)](docs/library-layouts.zh.md)
 - [Barcode checks, caching and cross-batch calibration (Chinese)](docs/breeding-online.zh.md)
 - [Original Feishu usage guide (Chinese)](https://zimablueai.feishu.cn/wiki/MFyEw1nmAi6W6BkHJOBcBCP3nLc?fromScene=spaceOverview)
@@ -330,7 +384,7 @@ An experimental eight-base R1 reviewer is available on this branch. Train a look
 
 ## Version
 
-0.2.3 development, build-261127
+0.2.4, build-261205
 
 ## License
 

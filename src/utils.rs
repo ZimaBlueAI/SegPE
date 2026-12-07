@@ -765,13 +765,50 @@ pub fn readfa_to_id_btreemap(fa_file: &str) -> BTreeMap<String, Vec<u8>> {
 
 // 集中管理所有修剪和质控参数
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PolyUnresolved { Single, Trim, Keep, QualityPrefix, QualityTransition }
+pub enum PolyUnresolved {
+    #[value(name = "single-read", alias = "single")]
+    Single,
+    Trim,
+    Keep,
+    QualityPrefix,
+    QualityTransition,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolyEnd {
+    #[default]
+    Both,
+    #[value(name = "3prime")]
+    ThreePrime,
+    #[value(name = "5prime")]
+    FivePrime,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolyBridge {
+    #[default]
+    Off,
+    Conservative,
+    Aggressive,
+}
+
+impl PolyBridge {
+    fn can_cross(self, outer: usize, minimum: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Conservative => outer < minimum,
+            Self::Aggressive => true,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TrimConfig {
-    pub qual_trim: u8,
+    pub qual_trim: (u8, u8),
     pub qual_window: usize,
-    pub poly_interrupted: bool,
+    pub qual_window_cutoff: u8,
+    pub poly_bridge: PolyBridge,
+    pub poly_end: PolyEnd,
     pub poly_mate: bool,
     pub poly_unresolved: PolyUnresolved,
     pub n_trim: bool,
@@ -952,7 +989,7 @@ pub trait LowQualityControlTrait {
 
 pub struct LowQualityControlTrimmer;
 
-fn terminal_poly(mut bases: impl Iterator<Item = u8>, minimum: usize, bridge: bool) -> usize {
+fn terminal_poly(mut bases: impl Iterator<Item = u8>, minimum: usize, bridge: PolyBridge) -> usize {
     let Some(base) = bases.next().map(|b| b.to_ascii_uppercase()).filter(|&b| is_acgt(b)) else {
         return 0;
     };
@@ -964,7 +1001,7 @@ fn terminal_poly(mut bases: impl Iterator<Item = u8>, minimum: usize, bridge: bo
         }
         // Once the outer run qualifies on its own, require stronger evidence
         // before crossing a possible template boundary.
-        if bridge && is_acgt(b.to_ascii_uppercase()) {
+        if is_acgt(b.to_ascii_uppercase()) && bridge.can_cross(run, minimum) {
             let inner = bases.take_while(|b| b.to_ascii_uppercase() == base).count();
             let min_inner = if run >= minimum { 3 } else { 1 };
             if inner >= min_inner && run + inner >= minimum {
@@ -993,12 +1030,12 @@ fn quality_prefix(qualities: &[u8], width: usize, cutoff: u8, offset: u8) -> usi
     qualities.len()
 }
 
-fn poly_candidate(seq: &[u8], min: usize, interrupted: bool) -> Option<(usize,usize)> {
+fn poly_candidate(seq: &[u8], min: usize, bridge: PolyBridge) -> Option<(usize,usize)> {
     let base = seq.last()?.to_ascii_uppercase();
     if !is_acgt(base) { return None; }
     let outer = seq.iter().rev().take_while(|b| b.to_ascii_uppercase() == base).count();
     let mut span = outer;
-    if interrupted && outer < seq.len() && is_acgt(seq[seq.len() - outer - 1]) {
+    if outer < seq.len() && is_acgt(seq[seq.len() - outer - 1]) && bridge.can_cross(outer, min) {
         let inner = seq[..seq.len() - outer - 1].iter().rev()
             .take_while(|b| b.to_ascii_uppercase() == base).count();
         if inner > 0 && inner + outer >= min { span += inner + 1; }
@@ -1027,7 +1064,7 @@ fn quality_g_cut(seq: &[u8], qual: &[u8], cut: usize, cfg: &TrimConfig) -> usize
 pub fn mate_poly_end(seq: &[u8], qual: &[u8], mate: &[u8], mq: &[u8], cfg: &TrimConfig) -> Option<usize> {
     const BODY: usize = 36;
     const SEED: usize = 8;
-    let (span,outer) = poly_candidate(seq,cfg.poly_trim?,cfg.poly_interrupted)?;
+    let (span,outer) = poly_candidate(seq,cfg.poly_trim?,cfg.poly_bridge)?;
     if seq.len() - span < BODY || mate.len() < BODY { return None; }
     let start = seq.len() - span;
     let body = start - BODY;
@@ -1108,7 +1145,7 @@ mod qc_tests {
     use super::*;
     #[test]
     fn qc_zero_minimum_long_tails_and_empty_inserts() {
-        let cfg=TrimConfig { qual_trim:20, qual_window:0, poly_interrupted:false, poly_mate:false, poly_unresolved:PolyUnresolved::Single, n_trim:true, poly_trim:None, length_offset:0,
+        let cfg=TrimConfig { qual_trim:(20, 20), qual_window:0, qual_window_cutoff:0, poly_bridge:PolyBridge::Off, poly_end:PolyEnd::Both, poly_mate:false, poly_unresolved:PolyUnresolved::Single, n_trim:true, poly_trim:None, length_offset:0,
             ascii_offset:33,trim_name:true,trim_bool:true,min_mean_q:25,min_complexity:0.,discard_failed:true };
         let trimmer=LowQualityControlTrimmer;
         assert_eq!(trimmer.trim_low_quality(b"",b"",&cfg,None),None);
@@ -1119,7 +1156,7 @@ mod qc_tests {
 
     #[test]
     fn substituted_poly_and_internal_quality() {
-        let run = |s: &[u8], enabled| terminal_poly(s.iter().copied(), 10, enabled);
+        let run = |s: &[u8], enabled| terminal_poly(s.iter().copied(), 10, if enabled { PolyBridge::Aggressive } else { PolyBridge::Off });
         assert_eq!(run(b"AAAAAAACAAAAAAATC", true), 15);
         assert_eq!(run(b"AAAAAAACAAAAAAATC", false), 0);
         assert_eq!(run(b"aaaaaaaaaaCaaaaaa", true), 17);
@@ -1132,8 +1169,19 @@ mod qc_tests {
     }
 
     #[test]
+    fn conservative_poly_bridge_stops_at_a_qualifying_outer_run() {
+        let bridge = PolyBridge::Conservative;
+        let pure = b"TTCAAAGAAAAAAAAAAAAAAA";
+        let interrupted = b"TTCaaaaaaaCaaaaaaa";
+        assert_eq!(terminal_poly(pure.iter().rev().copied(), 10, bridge), 15);
+        assert_eq!(poly_candidate(pure, 10, bridge), Some((15, 15)));
+        assert_eq!(terminal_poly(interrupted.iter().rev().copied(), 10, bridge), 15);
+        assert_eq!(poly_candidate(interrupted, 10, bridge), Some((15, 7)));
+    }
+
+    #[test]
     fn mate_evidence_for_natural_and_artificial_ends() {
-        let cfg = TrimConfig { qual_trim: 0, qual_window: 0, poly_interrupted: true, poly_mate: true, poly_unresolved:PolyUnresolved::Single,
+        let cfg = TrimConfig { qual_trim: (0, 0), qual_window: 0, qual_window_cutoff: 0, poly_bridge: PolyBridge::Aggressive, poly_end: PolyEnd::Both, poly_mate: true, poly_unresolved:PolyUnresolved::Single,
             n_trim: false, poly_trim: Some(10), length_offset: 0, ascii_offset: 33, trim_name: false,
             trim_bool: true, min_mean_q: 0, min_complexity: 0., discard_failed: false };
         let body = b"ACTGTAGCAGCTGATCTACTGCAAAGGTTCTATCCGAAGTC";
@@ -1146,7 +1194,7 @@ mod qc_tests {
         assert_eq!(mate_poly_end(&seq,&high,&one_error,&high,&cfg), Some(seq.len()));
         let q10 = vec![b'+';mate.len()];
         assert_eq!(mate_poly_end(&seq,&high,&mate,&q10,&cfg),Some(seq.len()));
-        assert_eq!(poly_candidate(b"TTCAAGAAAAAAAAAAAA",10,true),Some((15,12)));
+        assert_eq!(poly_candidate(b"TTCAAGAAAAAAAAAAAA",10,PolyBridge::Aggressive),Some((15,12)));
         let biological = [body.as_slice(), b"GGGTCCTAACTAGAT"].concat();
         let mate = reverse_complement(&biological);
         assert_eq!(mate_poly_end(&seq,&high,&mate,&high,&cfg), Some(body.len()+3));
@@ -1181,32 +1229,36 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
         let min_length = trim_config.length_offset;
         let mut left = 0;
         let mut right = seq.len();
-        let trim_base = |i: usize| {
-            qual[i].saturating_sub(trim_config.ascii_offset) < trim_config.qual_trim
+        let trim_base = |i: usize, cutoff: u8| {
+            qual[i].saturating_sub(trim_config.ascii_offset) < cutoff
                 || (trim_config.n_trim && !is_acgt(seq[i]))
         };
-        while left < right && trim_base(left) { left += 1; }
-        while left < right && trim_base(right - 1) { right -= 1; }
+        while left < right && trim_base(left, trim_config.qual_trim.0) { left += 1; }
+        while left < right && trim_base(right - 1, trim_config.qual_trim.1) { right -= 1; }
         if trim_config.qual_window > 0 {
             right = left + quality_prefix(&qual[left..right], trim_config.qual_window,
-                                          trim_config.qual_trim, trim_config.ascii_offset);
+                                          trim_config.qual_window_cutoff, trim_config.ascii_offset);
         }
         if let Some(run) = trim_config.poly_trim {
-            if let Some(end) = mate_end.filter(|&e| right == seq.len() && e >= left && e <= right) {
-                right = end;
-            } else {
-                let tail = &seq[left..right];
-                right -= match trim_config.poly_unresolved {
-                    PolyUnresolved::Single => terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_interrupted),
-                    PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition => {
-                        let n = terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_interrupted);
-                        tail.len()-quality_g_cut(tail,&qual[left..right],tail.len()-n,trim_config)
-                    }
-                    PolyUnresolved::Trim => poly_candidate(tail,run,trim_config.poly_interrupted).map_or(0,|(n,_)|n),
-                    PolyUnresolved::Keep => 0,
-                };
+            if trim_config.poly_end != PolyEnd::FivePrime {
+                if let Some(end) = mate_end.filter(|&e| right == seq.len() && e >= left && e <= right) {
+                    right = end;
+                } else {
+                    let tail = &seq[left..right];
+                    right -= match trim_config.poly_unresolved {
+                        PolyUnresolved::Single => terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_bridge),
+                        PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition => {
+                            let n = terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_bridge);
+                            tail.len()-quality_g_cut(tail,&qual[left..right],tail.len()-n,trim_config)
+                        }
+                        PolyUnresolved::Trim => poly_candidate(tail,run,trim_config.poly_bridge).map_or(0,|(n,_)|n),
+                        PolyUnresolved::Keep => 0,
+                    };
+                }
             }
-            left += terminal_poly(seq[left..right].iter().copied(), run, trim_config.poly_interrupted);
+            if trim_config.poly_end != PolyEnd::ThreePrime {
+                left += terminal_poly(seq[left..right].iter().copied(), run, trim_config.poly_bridge);
+            }
         }
         if trim_config.min_mean_q > 0 {
             let sum: u64 = qual[left..right].iter().map(|q|u64::from(q.saturating_sub(trim_config.ascii_offset))).sum();

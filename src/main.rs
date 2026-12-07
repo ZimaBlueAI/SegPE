@@ -84,7 +84,7 @@ struct Args {
     #[arg(long)]
     pe1_fastq: String,
 
-    /// Path of PE1 fastq file
+    /// R2 FASTQ for paired-end input. Omit for single-end input.
     #[arg(long, default_value_t = String::from(""))]
     pe2_fastq: String,
 
@@ -92,7 +92,7 @@ struct Args {
     #[arg(short, long, default_value_t = 6)]
     seed_len: usize,
 
-    /// Merged overlapped PE
+    /// Merge overlapping mates. Requires paired FASTQ.
     #[arg(long, default_value_t = false)]
     merge_pe: bool,
 
@@ -140,56 +140,68 @@ struct Args {
     #[arg(long, default_value_t = -1)]
     gap_extend_score: i8,
 
-    /// Trim terminal bases below this Phred score (see --quality-ascii-offset).
-    #[arg(long, default_value_t = 0)]
-    qual_trim: u8,
+    /// Trim terminal bases below Q (both ends) or Q5,Q3 (separate ends). Zero leaves that end unchanged.
+    #[arg(long, value_name = "Q or Q5,Q3", default_value = "0", value_parser = parse_terminal_quality, help_heading = "Read quality and filtering")]
+    qual_trim: (u8, u8),
 
-    /// With --qual-trim, cut at the first low-Q base in the first failing mean-Phred window.
-    #[arg(long, default_value_t = 0)]
+    /// Cut at the first low-Q base in the first failing mean-Phred window.
+    #[arg(long = "qual-truncate-window", alias = "qual-window", default_value_t = 0, help_heading = "Read quality and filtering")]
     qual_window: usize,
 
+    /// Mean Phred cutoff for the truncation window. Defaults to the 3' terminal cutoff.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=93), help_heading = "Read quality and filtering")]
+    qual_truncate_q: Option<u8>,
+
     /// Minimum mean Phred of the retained insert.
-    #[arg(long, default_value_t=0)]
+    #[arg(long, default_value_t = 0, help_heading = "Read quality and filtering")]
     min_mean_q: u8,
 
     /// Minimum dinucleotide entropy of the insert, in bits (zero disables).
-    #[arg(long, default_value_t=0.0)]
+    #[arg(long, default_value_t = 0.0, help_heading = "Read quality and filtering")]
     min_complexity: f64,
 
     /// Omit templates failing quality, complexity or enabled trimming checks.
-    #[arg(long)]
+    #[arg(long, help_heading = "Read quality and filtering")]
     discard_failed: bool,
 
-    /// quality ASCII offset
-    #[arg(long, default_value_t = 33)]
+    /// ASCII offset used to decode FASTQ Phred scores.
+    #[arg(long, default_value_t = 33, help_heading = "Read quality and filtering")]
     quality_ascii_offset: u8,
 
-    /// Whether to trim N/non-ACGT at both ends
-    #[arg(long, default_value_t = false)]
+    /// Trim non-ACGT bases from both ends.
+    #[arg(long, help_heading = "Read quality and filtering")]
     n_trim: bool,
 
-    /// Minimum matching bases in a terminal poly-A/C/G/T run. Zero disables both-end trimming.
-    #[arg(long, default_value_t = 0)]
+    /// Minimum matching bases in a terminal poly-A/C/G/T run. Zero disables poly trimming.
+    #[arg(long, default_value_t = 0, help_heading = "Homopolymer tails")]
     poly_trim: usize,
 
-    /// Bridge one substituted base between same-base runs that jointly meet --poly-trim.
-    #[arg(long)]
+    /// Legacy form of --poly-bridge aggressive.
+    #[arg(long, hide = true)]
     poly_interrupted: bool,
 
+    /// Which read ends to trim for poly-A/C/G/T.
+    #[arg(long, value_enum, default_value_t = PolyEnd::Both, help_heading = "Homopolymer tails")]
+    poly_end: PolyEnd,
+
+    /// Bridge one interruption only when needed (conservative), or also extend qualifying tails (aggressive).
+    #[arg(long, value_enum, default_value_t = PolyBridge::Off, conflicts_with = "poly_interrupted", help_heading = "Homopolymer tails")]
+    poly_bridge: PolyBridge,
+
     /// Use high-quality opposite-mate support to refine a 3' poly boundary on unmerged pairs.
-    #[arg(long, requires = "pe2_fastq")]
+    #[arg(long, requires = "pe2_fastq", help_heading = "Homopolymer tails")]
     poly_mate: bool,
 
-    /// How to handle a 3' poly candidate without decisive mate evidence. Quality policies apply only to long G tails.
-    #[arg(long, value_enum, default_value_t = PolyUnresolved::Single)]
+    /// 3' trimming rule when mate evidence is absent or inconclusive. Quality policies apply only to long G tails.
+    #[arg(long = "poly-3prime-fallback", alias = "poly-unresolved", value_enum, default_value_t = PolyUnresolved::Single, help_heading = "Homopolymer tails")]
     poly_unresolved: PolyUnresolved,
 
-    /// The minimum retention length after removing low quality values. If it is shorter than this length, it will be classified as low quality
-    #[arg(long, default_value_t = 50)]
+    /// Minimum number of bases retained after trimming.
+    #[arg(long = "min-length", aliases = ["length-offset", "minimum-length"], default_value_t = 50, help_heading = "Read quality and filtering")]
     length_offset: usize,
 
-    /// Number of cucurrency threads
-    #[arg(short, long, default_value_t = 8)]
+    /// Number of worker threads in the adapter command.
+    #[arg(short, long = "threads", aliases = ["num-threads", "thread"], default_value_t = 8)]
     num_threads: usize,
 
     /// batch size of reads, which every thread need to handle
@@ -2275,6 +2287,66 @@ mod tests {
     }
 }
 
+fn parse_terminal_quality(value: &str) -> Result<(u8, u8), String> {
+    let parse = |part: &str| {
+        part.parse::<u8>()
+            .ok()
+            .filter(|&q| q <= 93)
+            .ok_or_else(|| String::from("expected Q or Q5,Q3 with each Phred cutoff in 0..=93"))
+    };
+    match value.split_once(',') {
+        Some((five, three)) => Ok((parse(five)?, parse(three)?)),
+        None => parse(value).map(|q| (q, q)),
+    }
+}
+
+impl Args {
+    fn effective_poly_bridge(&self) -> PolyBridge {
+        if self.poly_interrupted { PolyBridge::Aggressive } else { self.poly_bridge }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if (self.poly_unresolved != PolyUnresolved::Single && self.poly_trim == 0)
+            || (matches!(self.poly_unresolved, PolyUnresolved::Keep | PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition) && !self.poly_mate) {
+            return Err("--poly-3prime-fallback requires a positive --poly-trim; keep and quality policies also require --poly-mate".into());
+        }
+        if self.poly_mate && (self.poly_trim == 0 || self.pe2_fastq.is_empty()) {
+            return Err("--poly-mate requires a positive --poly-trim and paired FASTQ".into());
+        }
+        if self.qual_truncate_q.is_some() && self.qual_window == 0 {
+            return Err("--qual-truncate-q requires a positive --qual-truncate-window".into());
+        }
+        if self.qual_window > 0 && self.qual_truncate_q.unwrap_or(self.qual_trim.1) == 0 {
+            return Err("--qual-truncate-window requires a positive 3-prime quality cutoff in --qual-trim or --qual-truncate-q".into());
+        }
+        let poly_bridge = self.effective_poly_bridge();
+        if self.poly_trim == 0 && (poly_bridge != PolyBridge::Off || self.poly_end != PolyEnd::Both) {
+            return Err("--poly-bridge and --poly-end require a positive --poly-trim".into());
+        }
+        if self.poly_end == PolyEnd::FivePrime && (self.poly_mate || self.poly_unresolved != PolyUnresolved::Single) {
+            return Err("--poly-mate and --poly-3prime-fallback apply to 3-prime trimming".into());
+        }
+        if !(0.0..=8.0).contains(&self.min_complexity) || self.min_mean_q > 93 {
+            return Err("invalid QC threshold".into());
+        }
+
+        if !Path::new(&self.pe1_fastq).exists() {
+            return Err(format!("PE1 FASTQ file not found: {}", self.pe1_fastq));
+        }
+
+        if self.merge_error_percent > 0 && !self.merge_pe {
+            return Err("--merge-error-percent requires --merge-pe".into());
+        }
+        if self.merge_pe && self.pe2_fastq.is_empty() {
+            return Err("--merge-pe requires paired FASTQ".into());
+        }
+        if !self.pe2_fastq.is_empty() && !Path::new(&self.pe2_fastq).exists() {
+            return Err(format!("R2 FASTQ file not found: {}", self.pe2_fastq));
+        }
+        Ok(())
+    }
+}
+
 fn main() {
     env_logger::init();
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("inspect")){
@@ -2289,35 +2361,15 @@ fn main() {
         return;
     }
 
-    let mut args = Args::parse();
-    if (args.poly_unresolved != PolyUnresolved::Single && args.poly_trim == 0)
-        || (matches!(args.poly_unresolved, PolyUnresolved::Keep | PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition) && !args.poly_mate) {
-        eprintln!("--poly-unresolved requires --poly-trim; keep and quality policies additionally require --poly-mate");
+    let args = Args::parse();
+    if let Err(message) = args.validate() {
+        eprintln!("{message}");
         std::process::exit(1);
     }
-    if args.poly_mate && (args.poly_trim == 0 || args.pe2_fastq.is_empty()) {
-        eprintln!("--poly-mate requires a positive --poly-trim and paired FASTQ");
-        std::process::exit(1);
-    }
-    if args.qual_window > 0 && args.qual_trim == 0 || args.poly_interrupted && args.poly_trim == 0 {
-        eprintln!("--qual-window requires a positive --qual-trim, and --poly-interrupted requires a positive --poly-trim");
-        std::process::exit(1);
-    }
-    if !(0.0..=8.0).contains(&args.min_complexity) || args.min_mean_q > 93 {
-        eprintln!("invalid QC threshold"); std::process::exit(1);
-    }
-
-    if !Path::new(&args.pe1_fastq).exists() {
-        error!("PE1 FASTQ file not found: {}", args.pe1_fastq);
-        std::process::exit(1);
-    }
-
     if args.pe2_fastq.is_empty() {
-        info!("Running in single-end mode with PE1 file only");
-    } else if !Path::new(&args.pe2_fastq).exists() {
-        warn!("PE2 FASTQ file not found: {}. Running in single-end mode.", args.pe2_fastq);
-        args.pe2_fastq = String::new();
+        info!("Running in single-end mode with R1 only");
     }
+    let poly_bridge = args.effective_poly_bridge();
 
     let input_config = InputConfig {
         five_art_fa: args.five_art_fa.clone(),
@@ -2373,7 +2425,9 @@ fn main() {
     let trim_config = TrimConfig {
         qual_trim: args.qual_trim,
         qual_window: args.qual_window,
-        poly_interrupted: args.poly_interrupted,
+        qual_window_cutoff: args.qual_truncate_q.unwrap_or(args.qual_trim.1),
+        poly_bridge,
+        poly_end: args.poly_end,
         poly_mate: args.poly_mate,
         poly_unresolved: args.poly_unresolved,
         n_trim: args.n_trim,
@@ -2384,7 +2438,7 @@ fn main() {
         min_mean_q: args.min_mean_q,
         min_complexity: args.min_complexity,
         discard_failed: args.discard_failed,
-        trim_bool: args.qual_trim > 0 || args.n_trim || args.poly_trim > 0 || args.min_mean_q > 0 || args.min_complexity > 0.0 || args.discard_failed,
+        trim_bool: args.qual_trim != (0, 0) || args.qual_window > 0 || args.n_trim || args.poly_trim > 0 || args.min_mean_q > 0 || args.min_complexity > 0.0 || args.discard_failed,
     };
 
     let align_config = AlignConfig {

@@ -14,6 +14,7 @@ mod dual_index;
 mod inspect;
 mod pooled;
 mod quality;
+mod isolated_phred;
 mod r1_profile;
 mod paired_profile;
 mod r2_masks;
@@ -128,6 +129,18 @@ struct Args {
     /// Expected library protocol / sequencer / chemistry group for barcode aliases.
     #[arg(long, requires = "barcode_aliases")]
     alias_cohort: Option<String>,
+    /// Rescue unique 1-substitution 8-nt R1 neighbors using 8-base Phred odds (strict, acc, or TAU,GAMMA,MIN_ANCHOR).
+    #[arg(long, requires = "samples", conflicts_with_all = ["indels", "r1_error_profile", "paired_index_odds", "paired_error_profiles", "r2_substitution_masks", "r1_barcode_deletion"])]
+    isolated_phred_rescue: Option<String>,
+    /// Optional labelled directional control TSV (label, 8-nt R1 barcode, Phred+33) to learn batch-confirmed 1-base aliases.
+    #[arg(long, requires = "isolated_phred_rescue")]
+    directional_controls: Option<PathBuf>,
+    /// Extract high-confidence barcode training labels from 3' adapter read-through in R1 before demultiplexing.
+    #[arg(long, requires = "isolated_phred_rescue")]
+    auto_readthrough_adapter: Option<String>,
+    /// Self-train recurrent high-Q barcode variants on unique degree-1 neighbors directly from unlabelled R1 counts.
+    #[arg(long, requires = "isolated_phred_rescue")]
+    auto_satellite: bool,
     /// Correct one substitution only for R1 prefix barcodes at least three
     /// bases from every other sample. Requires --errors 1 and A/C/G/T prefixes.
     #[arg(long, conflicts_with = "indels")]
@@ -178,7 +191,7 @@ struct Args {
     /// Minimum empirical dinucleotide entropy in bits. Zero disables the filter.
     #[arg(long, default_value_t = 0.0)]
     min_complexity: f64,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, alias = "minimum-length", default_value_t = 1)]
     min_length: usize,
     /// Omit failed QC records from FASTQ; counts are retained in counts.tsv.
     #[arg(long)]
@@ -855,7 +868,28 @@ pub fn run() -> io::Result<()> {
         }
         Some(widths)
     } else { None };
-    let exact = if deletion.is_none() && fixed_widths.is_none() && r1_profile.is_none() { ExactPrefix::build(&table) } else { None };
+    let iso_scorer = if let Some(spec) = &a.isolated_phred_rescue {
+        if streams.len() != 1 || streams[0].source != 0 || a.errors > 1 {
+            return Err(bad(
+                "--isolated-phred-rescue requires a single R1 stream and --errors 0 or 1",
+            ));
+        }
+        let params = isolated_phred::GateParams::parse(spec)?;
+        let mut scorer =
+            isolated_phred::Scorer::build(&table, params, a.directional_controls.as_deref())?;
+        if a.auto_readthrough_adapter.is_some() || a.auto_satellite {
+            scorer.self_train(
+                &streams[0],
+                &table,
+                a.auto_readthrough_adapter.as_deref(),
+                a.auto_satellite,
+            )?;
+        }
+        Some(scorer)
+    } else {
+        None
+    };
+    let exact = if iso_scorer.is_none() && deletion.is_none() && fixed_widths.is_none() && r1_profile.is_none() { ExactPrefix::build(&table) } else { None };
     let fingerprint = a.r1_fingerprint.as_deref()
         .map(|path| fingerprint::Panel::load(path, &table)).transpose()?;
     let udi_rescue = a.udi_max_mismatch_q
@@ -1080,6 +1114,13 @@ pub fn run() -> io::Result<()> {
                         }
                     })
                 }).map(|row| &table[row]);
+            }
+        } else if let Some(scorer) = &iso_scorer {
+            if !conflict {
+                if let Some(i) = scorer.classify(&reads[0].seq, &reads[0].qual) {
+                    chosen = Some(&table[i]);
+                    boundaries[0] = 8;
+                }
             }
         } else if let Some(Some((i, ambiguous))) = literal.filter(|_| !conflict) {
             chosen = Some(&table[i]);
