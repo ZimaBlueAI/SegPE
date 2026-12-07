@@ -60,16 +60,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r = reads[i];
     var bd: u32 = 0xFFFFFFFFu;
     var bi: u32 = 0xFFFFFFFFu;
+    var tied: u32 = 0u;
     for (var a: u32 = 0u; a < params.n_adapters; a = a + 1u) {
-        let d = hamming2(r, adapters[a]);
+        let d = hamming2(r, adapters[2u*a]);
         // Strictly-less keeps the earliest adapter on a tie, matching the CPU.
         if (d < bd) {
             bd = d;
             bi = a;
+            tied = 0u;
+        } else if (d == bd && adapters[2u*a+1u] != adapters[2u*bi+1u]) {
+            tied = 0x80000000u;
         }
     }
     if (bd <= params.max_err) {
-        best[i] = bi;
+        best[i] = bi | tied;
     } else {
         best[i] = 0xFFFFFFFFu;
     }
@@ -91,7 +95,13 @@ impl GpuMatcher {
     /// Bring up a compute device and upload the adapter table.
     /// Returns `None` when no usable adapter exists, so the caller can fall
     /// back to the CPU without treating it as an error.
+    #[cfg(test)]
     pub fn new(packed_adapters: &[u32], max_err: u32) -> Option<GpuMatcher> {
+        Self::with_labels(packed_adapters, &vec![0; packed_adapters.len()], max_err)
+    }
+
+    pub fn with_labels(packed_adapters: &[u32], labels: &[u16], max_err: u32) -> Option<GpuMatcher> {
+        assert_eq!(packed_adapters.len(), labels.len());
         if packed_adapters.is_empty() {
             return None;
         }
@@ -145,9 +155,11 @@ impl GpuMatcher {
             cache: None,
         });
 
+        let entries: Vec<_> = packed_adapters.iter().zip(labels)
+            .flat_map(|(&code, &label)| [code, u32::from(label)]).collect();
         let adapters_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("adapters"),
-            contents: bytemuck::cast_slice(packed_adapters),
+            contents: bytemuck::cast_slice(&entries),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -293,6 +305,15 @@ pub fn match_batch_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_tie_requires_equal_distance_to_different_labels() {
+        if let Some(gpu) = GpuMatcher::with_labels(&[0, 1, 2], &[4, 4, 5], 1) {
+            let mut out = Vec::new();
+            gpu.match_batch(&[0, 3], &mut out);
+            assert_eq!(out, vec![0, 0x8000_0000]);
+        }
+    }
     use crate::matcher::pack2bit;
 
     fn packed(seqs: &[&[u8]]) -> Vec<u32> {

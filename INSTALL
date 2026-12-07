@@ -127,18 +127,12 @@ bgzip -@ 8 -c reads.fq > reads.fq.gz     # bgzip ships with htslib / the tabix p
 
 ## 0x06 Prebuilt binaries
 
-`bin/` holds builds for:
-
-- `segpe-v0.2.0-linux-x86_64`
-- `segpe-v0.2.0-linux-aarch64`
-- `segpe-v0.2.0-windows-x86_64.exe`
-
-No macOS build is shipped — none of the machines used to produce this release runs macOS.
-Build it from source with 0x02 above.
+The 0.2.1 source ZIP contains the files needed to build SegPE. Follow section
+0x02 to produce a release executable for the current machine.
 
 ## 0x07 Verify the build
 
 ```
-cargo test --release          # 25 tests, no network or GPU needed
-segpe --version               # expect: segpe version 0.2.0
+cargo test --release --locked
+segpe --version               # expect: segpe version 0.2.1
 ```

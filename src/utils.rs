@@ -54,6 +54,8 @@ pub struct Rec {
 pub struct ReadBlock {
     pub data: Vec<u8>,
     pub recs: Vec<Rec>,
+    // Original spans address this window; appended names/merged reads follow it.
+    mapped: Option<(std::sync::Arc<memmap2::Mmap>, usize, usize)>,
 }
 
 impl ReadBlock {
@@ -61,6 +63,7 @@ impl ReadBlock {
         ReadBlock {
             data: Vec::new(),
             recs: Vec::new(),
+            mapped: None,
         }
     }
 
@@ -68,6 +71,7 @@ impl ReadBlock {
         ReadBlock {
             data: Vec::with_capacity(bytes),
             recs: Vec::with_capacity(recs),
+            mapped: None,
         }
     }
 
@@ -82,27 +86,63 @@ impl ReadBlock {
     }
 
     pub fn clear(&mut self) {
+        self.mapped = None;
         self.data.clear();
         self.recs.clear();
     }
 
     #[inline]
     pub fn get(&self, s: Span) -> &[u8] {
-        &self.data[s.off as usize..s.off as usize + s.len as usize]
+        let mut off = s.off as usize;
+        if let Some((map, base, size)) = &self.mapped {
+            if off < *size {
+                return &map[base + off..base + off + s.len as usize];
+            }
+            off -= size;
+        }
+        &self.data[off..off + s.len as usize]
     }
 
     /// Append bytes to the arena and return the span covering them.
     /// Existing spans stay valid: they are indices, not pointers.
     #[inline]
     pub fn intern(&mut self, b: &[u8]) -> Span {
-        let off = self.data.len();
-        debug_assert!(off + b.len() <= u32::MAX as usize, "read block exceeds 4 GiB");
+        let off = self.data.len() + self.mapped.as_ref().map_or(0, |m| m.2);
+        assert!(off + b.len() <= u32::MAX as usize, "read block exceeds 4 GiB");
         self.data.extend_from_slice(b);
         Span {
             off: off as u32,
             len: b.len() as u32,
         }
     }
+}
+
+/// Parse four-line plain FASTQ directly in the shared read-only file mapping.
+pub fn mapped_block(map: &std::sync::Arc<memmap2::Mmap>, cursor: &mut usize, count: usize)
+    -> std::io::Result<ReadBlock>
+{
+    let base = *cursor;
+    let mut block = ReadBlock::with_capacity(0, count);
+    'records: while block.recs.len() < count {
+        let mut spans = [Span::default(); 4];
+        for span in &mut spans {
+            let rest = &map[*cursor..];
+            if rest.is_empty() { break 'records; }
+            let n = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            let len = n - usize::from(rest[..n].ends_with(b"\r"));
+            let off = *cursor - base;
+            *cursor += n + usize::from(n < rest.len());
+            if *cursor - base > u32::MAX as usize {
+                return Err(std::io::Error::other("FASTQ block exceeds 4 GiB; reduce --batch"));
+            }
+            *span = Span { off: off as u32, len: len as u32 };
+        }
+        let [name, seq, plus, qual] = spans;
+        validate_quality_length(seq, qual)?;
+        block.recs.push(Rec { name, seq, plus, qual });
+    }
+    block.mapped = Some((map.clone(), base, *cursor - base));
+    Ok(block)
 }
 
 /// Read one line into `data`, returning the span with the trailing newline
@@ -156,9 +196,17 @@ pub fn read_block<R: BufRead + ?Sized>(
             Some(s) => s,
             None => break,
         };
+        validate_quality_length(seq, qual)?;
         blk.recs.push(Rec { name, seq, plus, qual });
     }
     Ok(blk.recs.len())
+}
+
+fn validate_quality_length(seq: Span, qual: Span) -> std::io::Result<()> {
+    if seq.len != qual.len {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "FASTQ sequence and quality lengths differ"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +773,9 @@ pub struct TrimConfig {
     pub poly_trim: Option<usize>,
     pub trim_name: bool,
     pub trim_bool: bool,
+    pub min_mean_q: u8,
+    pub min_complexity: f64,
+    pub discard_failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -891,6 +942,21 @@ pub trait LowQualityControlTrait {
 
 pub struct LowQualityControlTrimmer;
 
+#[cfg(test)]
+mod qc_tests {
+    use super::*;
+    #[test]
+    fn qc_zero_minimum_long_tails_and_empty_inserts() {
+        let cfg=TrimConfig { qual_trim:20, n_trim:true, poly_trim:None, length_offset:0,
+            ascii_offset:33,trim_name:true,trim_bool:true,min_mean_q:25,min_complexity:0.,discard_failed:true };
+        let trimmer=LowQualityControlTrimmer;
+        assert_eq!(trimmer.trim_low_quality(b"",b"",&cfg),None);
+        assert_eq!(trimmer.trim_low_quality(&[b'A';1024],&[b'!';1024],&cfg),None);
+        assert_eq!(trimmer.trim_low_quality(b"NACGTN",b"!IIII!",&cfg),Some((1,5)));
+        assert_eq!(trimmer.trim_low_quality(b"ACGT",b"I!!I",&cfg),None);
+    }
+}
+
 impl LowQualityControlTrait for LowQualityControlTrimmer {
     fn trim_low_quality(
         &self,
@@ -898,155 +964,32 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
         qual: &[u8],
         trim_config: &TrimConfig,
     ) -> Option<(usize, usize)> {
-        let qual_threshold = if trim_config.qual_trim > 0 {
-            Some(trim_config.qual_trim)
-        } else {
-            None
-        };
-        let n_trim = trim_config.n_trim;
         let min_length = trim_config.length_offset;
-        let ascii_offset = trim_config.ascii_offset;
-        let poly_trim = trim_config.poly_trim;
-        let mut left = 0usize;
+        let mut left = 0;
         let mut right = seq.len();
-
-        // 1. 5'端低质量修剪
-        if let Some(thresh) = qual_threshold {
-            let (mut l_q, mut r_q, mut l_i, mut r_i) = (0u8, 0u8, 0u8, 0u8);
-            // 3'端
-            while right > left && right >= seq.len() / 2 {
-                let q = qual[right - 1] - ascii_offset;
-                r_q += q;
-                r_i += 1;
-                if r_q < thresh * r_i {
-                    right -= 1;
-                } else {
-                    break;
-                }
+        let trim_base = |i: usize| {
+            qual[i].saturating_sub(trim_config.ascii_offset) < trim_config.qual_trim
+                || (trim_config.n_trim && !is_acgt(seq[i]))
+        };
+        while left < right && trim_base(left) { left += 1; }
+        while left < right && trim_base(right - 1) { right -= 1; }
+        if let Some(run) = trim_config.poly_trim {
+            if let Some(&base) = seq[left..right].last().filter(|b| is_acgt(**b)) {
+                let n = seq[left..right].iter().rev().take_while(|b| **b == base).count();
+                if n >= run { right -= n; }
             }
-            // 5'端
-            while (right - left) >= min_length - 1 {
-                let q = qual[left] - ascii_offset;
-                l_q += q;
-                l_i += 1;
-                if l_q < thresh * l_i {
-                    left += 1;
-                } else {
-                    break;
-                }
-            }
-            // 5'端修剪后，补充判断是否需要3'端修剪
-            if (right - left) >= min_length && right <= seq.len() / 2 {
-                while (right - left) >= min_length - 1 {
-                    let q = qual[right - 1] - ascii_offset;
-                    r_q += q;
-                    r_i += 1;
-                    if r_q < thresh * r_i {
-                        right -= 1;
-                    } else {
-                        break;
-                    }
-                }
+            if let Some(&base) = seq[left..right].first().filter(|b| is_acgt(**b)) {
+                let n = seq[left..right].iter().take_while(|b| **b == base).count();
+                if n >= run { left += n; }
             }
         }
-
-        // 2. N/非ACGT修剪
-        if n_trim {
-            // 3'端
-            let mut r_n = false;
-            let mut tmp_right = right;
-            while tmp_right > left && tmp_right >= seq.len() / 2 {
-                let c = seq[tmp_right - 1];
-                if is_acgt(c) && r_n {
-                    break;
-                } else if !is_acgt(c) {
-                    tmp_right -= 1;
-                    r_n = true;
-                } else {
-                    tmp_right -= 1;
-                }
-            }
-            if r_n {
-                right = tmp_right;
-            }
-            // 5'端
-            let mut l_n = false;
-            let mut tmp_left = left;
-            while tmp_left < right && right - tmp_left >= min_length - 1 {
-                let c = seq[tmp_left];
-                if is_acgt(c) && l_n {
-                    break;
-                } else if !is_acgt(c) {
-                    tmp_left += 1;
-                    l_n = true;
-                } else {
-                    tmp_left += 1;
-                }
-            }
-            if l_n {
-                left = tmp_left;
-            }
-            // 5'端修剪后，补充判断是否需要3'端修剪
-            if (right - left) >= min_length && right <= seq.len() {
-                let mut r_n = false;
-                let mut tmp_right = right;
-                while (tmp_right - left) >= min_length - 1 {
-                    let c = seq[tmp_right - 1];
-                    if is_acgt(c) && r_n {
-                        break;
-                    } else if !is_acgt(c) {
-                        tmp_right -= 1;
-                        r_n = true;
-                    } else {
-                        tmp_right -= 1;
-                    }
-                }
-                if r_n {
-                    right = tmp_right;
-                }
-            }
+        if trim_config.min_mean_q > 0 {
+            let sum: u64 = qual[left..right].iter().map(|q|u64::from(q.saturating_sub(trim_config.ascii_offset))).sum();
+            if sum < (right-left) as u64 * u64::from(trim_config.min_mean_q) { return None; }
         }
-
-        // 3. poly-A/C/G/T末端修剪（可选）
-        if let Some(poly_n) = poly_trim {
-            // 3'端
-            if right - left >= min_length {
-                let base = seq[right - 1];
-                let mut count = 1;
-                let mut temp_right = right;
-                while temp_right > left && (temp_right - left) >= min_length {
-                    let c = seq[temp_right - 1];
-                    if c == base && is_acgt(c) {
-                        count += 1;
-                        temp_right -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                if count >= poly_n {
-                    right = temp_right;
-                }
-            }
-            // 5'端
-            if right - left >= min_length {
-                let base = seq[left];
-                let mut count = 1;
-                let mut temp_left: usize = left;
-                while (right - temp_left) >= min_length {
-                    let c = seq[temp_left];
-                    if c == base && is_acgt(c) {
-                        count += 1;
-                        temp_left += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if count >= poly_n {
-                    left = temp_left;
-                }
-            }
+        if trim_config.min_complexity > 0.0 && crate::layout::base_entropy(&seq[left..right]) < trim_config.min_complexity {
+            return None;
         }
-
         // 4. 长度判断
         if right > left && (right - left) >= min_length {
             Some((left, right))

@@ -17,6 +17,11 @@ mod bgzf;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod matcher;
+mod panel;
+mod layout;
+mod ascend;
+#[cfg(feature = "cuda")]
+mod cuda_panel;
 mod simd;
 mod utils;
 pub use utils::{InputConfig, TrimConfig};
@@ -29,12 +34,14 @@ use utils::*;
 // what kept thread scaling flat past ~4 threads. mimalloc has per-thread heaps
 // and is portable across Linux/macOS/Windows and x86_64/aarch64.
 #[global_allocator]
+#[cfg(feature = "mimalloc")]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser, Debug)]
 #[command(
     author = "BENM",
-    version = "version 0.2.0",
+    after_help = "For Hyper-seq inline layouts, external index reads, CygnusBio-style synchronized round FASTQs, or QC-only processing, run: segpe layout --help",
+    version = concat!("version ", env!("CARGO_PKG_VERSION")),
     about = "SegPE: a simple program for classifing and separating PE/SE FASTQ after removing adapters via adapter-index seq",
     long_about = "Algorithmic ideas of SegPE:
     - Exact match search: This is a more direct method for finding exact matches of artificial sequences.
@@ -92,6 +99,18 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     error_tolerance: u8,
 
+    /// One-based barcode start in a shared fixed-width 5' layout.
+    #[arg(long)]
+    five_index_start: Option<usize>,
+
+    /// Barcode error allowance for a shared layout (default: panel correction radius).
+    #[arg(long)]
+    index_errors: Option<usize>,
+
+    /// Headerless TSV of 5' index name, 3' index name, sample. Both ends must match on a selected mate.
+    #[arg(long)]
+    barcode_pairs: Option<String>,
+
     /// Number of alignment macth score
     #[arg(short, long, default_value_t = 1)]
     match_score: i8,
@@ -111,6 +130,18 @@ struct Args {
     /// Low quality pruning threshold (Phred score, automatic ASCII recognition), no pruning if not set
     #[arg(long, default_value_t = 0)]
     qual_trim: u8,
+
+    /// Minimum mean Phred of the retained insert.
+    #[arg(long, default_value_t=0)]
+    min_mean_q: u8,
+
+    /// Minimum dinucleotide entropy of the insert, in bits (zero disables).
+    #[arg(long, default_value_t=0.0)]
+    min_complexity: f64,
+
+    /// Omit templates failing quality, complexity or enabled trimming checks.
+    #[arg(long)]
+    discard_failed: bool,
 
     /// quality ASCII offset
     #[arg(long, default_value_t = 33)]
@@ -161,11 +192,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     max_mem: usize,
 
-    /// Compute device for anchored 5' adapter matching.
-    /// `auto` uses the GPU only when the CPU variant index could not be built,
-    /// `gpu` forces it, `cpu` never uses it. Requires --features gpu; without
-    /// that feature anything but `cpu` just warns and continues on the CPU.
-    #[arg(long, default_value_t = String::from("auto"))]
+    /// auto/cpu, wgpu (gpu), or fixed-layout barcode acceleration (cuda/npu).
+    #[arg(long, default_value = "auto", value_parser = ["auto","cpu","gpu","cuda","npu"])]
     device: String,
 }
 
@@ -223,7 +251,7 @@ impl Interner {
         if let Some(&id) = self.index.get(s) {
             return id;
         }
-        let id = self.names.len() as NameId;
+        let id = NameId::try_from(self.names.len()).expect("too many distinct FASTA and sample names for 16-bit IDs");
         self.names.push(s.to_string());
         self.index.insert(s.to_string(), id);
         id
@@ -291,6 +319,9 @@ impl OutputFiles {
 
 /// Everything the classifier needs, resolved to interned ids and byte slices.
 struct Refs {
+    panel: Option<panel::Panel>,
+    three_panel: Option<panel::Panel>,
+    pairs: Option<HashMap<(NameId, NameId), NameId>>,
     /// Exact 5' adapter sequence -> classification. Covers adapters the variant
     /// index cannot hold (wrong length, or containing ambiguity codes).
     five_artificial_idx_map: BTreeMap<Vec<u8>, NameId>,
@@ -308,8 +339,8 @@ struct Refs {
     three_index_map: Vec<(Vec<u8>, NameId, SeqMatcher)>,
     three_artificial_len: usize,
     /// seed -> [(adapter id, offset of the seed inside that adapter)]
-    five_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>>,
-    three_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>>,
+    five_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, usize)>>,
+    three_art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, usize)>>,
     /// adapter id -> adapter sequence, indexed by interned id.
     five_seq_by_id: Vec<Option<Vec<u8>>>,
     three_seq_by_id: Vec<Option<Vec<u8>>>,
@@ -508,6 +539,24 @@ fn merge_pe(
 /// `ext` is an overlay of adapter prefixes learned from earlier reads. It used
 /// to be a full clone of the base map per batch; the overlay only holds the new
 /// entries and is consulted before the base map, which is equivalent.
+fn nearest_index(region: &[u8], indexes: &[(Vec<u8>, NameId, SeqMatcher)], budget: usize)
+    -> Option<(NameId, bool)>
+{
+    let mut best = budget + 1;
+    let mut winner = None;
+    for (seq, id, _) in indexes {
+        if let Some(d) = approx_contains(region, seq, budget.min(best)) {
+            if d < best {
+                best = d;
+                winner = Some((*id, false));
+            } else if let Some((label, tied)) = &mut winner {
+                *tied |= *label != *id;
+            }
+        }
+    }
+    winner
+}
+
 fn classify_block(
     refs: &Refs,
     index_map_bool: bool,
@@ -521,14 +570,16 @@ fn classify_block(
     ambiguous_hits: &mut u64,
     // Per-read anchored adapter ids resolved elsewhere (the GPU kernel), or
     // `None` to resolve them here.
-    precomputed: Option<&[NameId]>,
+    precomputed: Option<&[(NameId, bool)]>,
 ) {
     cls_out.clear();
     cls_out.reserve(blk.recs.len());
     let five_art_length = refs.five_art_length;
     let seed_len = align_config.seed_len;
     let et = align_config.error_tolerance as usize;
+    let mut reversed = Vec::new();
 
+    let panel_hits = refs.panel.as_ref().and_then(|panel| panel.batch(blk, refs.unknown_id));
     for i in 0..blk.recs.len() {
         let rec = blk.recs[i];
         let read_len = rec.seq.len as usize;
@@ -544,14 +595,30 @@ fn classify_block(
         // Whether the anchored match was decided by a tie-break; needed again below,
         // where it keeps the guess out of the learned-prefix overlay.
         let mut tie_break = false;
-        if read_len > five_art_length {
+        if let Some(panel) = &refs.panel {
+            let hit = panel_hits.as_ref().and_then(|hits| hits[i])
+                .or_else(|| panel.classify(blk.get(rec.seq), et, refs.unknown_id));
+            if let Some(hit) = hit {
+                cls5 = hit.label;
+                left_trim_pos = hit.trim;
+                if hit.ambiguous {
+                    *ambiguous_hits += 1;
+                    match if refs.pairs.is_some() { AmbiguityPolicy::Separate } else { refs.ambiguity } {
+                        AmbiguityPolicy::Report => {}
+                        AmbiguityPolicy::Separate => cls5 = refs.ambiguous_id,
+                        AmbiguityPolicy::Unclassified => { cls5 = NAME_NONE; left_trim_pos = 0; }
+                    }
+                }
+            }
+        } else if read_len > five_art_length {
             let prefix = &blk.get(rec.seq)[..five_art_length];
             // The overlay carries the trim it was recorded with; an anchored
             // index hit always trims exactly `five_art_length`.
             let hit = ext.get(prefix).copied().or_else(|| {
                 let cls = match precomputed {
-                    Some(pre) if pre[i] != NAME_NONE => {
-                        Some(refs.five_adapter_cls[pre[i] as usize])
+                    Some(pre) if pre[i].0 != NAME_NONE => {
+                        tie_break = pre[i].1;
+                        Some(refs.five_adapter_cls[pre[i].0 as usize])
                     }
                     Some(_) => refs.five_artificial_idx_map.get(prefix).copied(),
                     None => match refs.five_variant_index.as_ref().and_then(|ix| ix.lookup(prefix)) {
@@ -597,7 +664,7 @@ fn classify_block(
 
         // Fallback for adapters the index cannot cover: a different length, an
         // ambiguity code, or an indel rather than a substitution.
-        if !cls5_bool && read_len > seed_len && !refs.five_art_seed_map.is_empty() {
+        if refs.panel.is_none() && !tie_break && !cls5_bool && read_len > seed_len && !refs.five_art_seed_map.is_empty() {
             let mut best_d = usize::MAX;
             let mut done = false;
             for j in 0..1 + et {
@@ -630,7 +697,6 @@ fn classify_block(
                             if d < best_d {
                                 best_d = d;
                                 cls5 = refs.five_adapter_cls[map_id5 as usize];
-                                cls5_bool = true;
                                 left_trim_pos = overlapping_len;
                                 if d == 0 {
                                     done = true;
@@ -650,21 +716,23 @@ fn classify_block(
         // read the index sequence straight out of it. The original guard here
         // was `!cls5_bool && max_score5 > 0`, which could never hold because the
         // two were only ever set together.
-        if index_map_bool
+        if refs.panel.is_none() && index_map_bool
             && left_trim_pos > 0
             && (cls5 == NAME_NONE || cls5 == refs.unknown_id)
             && !refs.five_index_map.is_empty()
         {
             let map_artseq = &blk.get(rec.seq)[..left_trim_pos];
             if map_artseq.len() >= seed_len {
-                for (idx_seq, idx_id, _matcher) in &refs.five_index_map {
-                    // Genuinely error-tolerant now: the previous
-                    // sparse_align call used the full index length as its
-                    // k-mer size, so it could only score an exact
-                    // occurrence and duplicated the literal check above.
-                    if approx_contains(map_artseq, idx_seq, et).is_some() {
-                        cls5 = *idx_id;
-                        break;
+                if let Some((id, tied)) = nearest_index(map_artseq, &refs.five_index_map, et) {
+                    cls5 = id;
+                    if tied {
+                        tie_break = true;
+                        *ambiguous_hits += 1;
+                        match refs.ambiguity {
+                            AmbiguityPolicy::Report => {}
+                            AmbiguityPolicy::Separate => cls5 = refs.ambiguous_id,
+                            AmbiguityPolicy::Unclassified => { cls5 = NAME_NONE; left_trim_pos = 0; }
+                        }
                     }
                 }
             }
@@ -672,7 +740,24 @@ fn classify_block(
 
         // 3' adapter
         let mut found3 = false;
-        if refs.three_artificial_len > 0 && read_len > seed_len {
+        if let Some(panel) = &refs.three_panel {
+            let seq = blk.get(rec.seq);
+            simd::reverse_into(&seq[read_len.saturating_sub(panel.length() + et)..], &mut reversed);
+            if let Some(hit) = panel.classify(&reversed, et, refs.unknown_id) {
+                right_trim_pos = read_len - hit.trim;
+                if index_map_bool {
+                    cls3 = hit.label;
+                    if hit.ambiguous {
+                        *ambiguous_hits += 1;
+                        match if refs.pairs.is_some() { AmbiguityPolicy::Separate } else { refs.ambiguity } {
+                            AmbiguityPolicy::Report => {}
+                            AmbiguityPolicy::Separate => cls3 = refs.ambiguous_id,
+                            AmbiguityPolicy::Unclassified => cls3 = NAME_NONE,
+                        }
+                    }
+                }
+            }
+        } else if refs.three_artificial_len > 0 && read_len > seed_len {
             let mut best_d = usize::MAX;
             let mut done = false;
             for j in 0..1 + et {
@@ -720,14 +805,15 @@ fn classify_block(
         if index_map_bool && found3 && !refs.three_index_map.is_empty() {
             let map_artseq = &blk.get(rec.seq)[right_trim_pos..];
             if map_artseq.len() >= seed_len {
-                for (idx_seq, idx_id, _matcher) in &refs.three_index_map {
-                    // Genuinely error-tolerant now: the previous
-                    // sparse_align call used the full index length as its
-                    // k-mer size, so it could only score an exact
-                    // occurrence and duplicated the literal check above.
-                    if approx_contains(map_artseq, idx_seq, et).is_some() {
-                        cls3 = *idx_id;
-                        break;
+                if let Some((id, tied)) = nearest_index(map_artseq, &refs.three_index_map, et) {
+                    cls3 = id;
+                    if tied {
+                        *ambiguous_hits += 1;
+                        match refs.ambiguity {
+                            AmbiguityPolicy::Report => {}
+                            AmbiguityPolicy::Separate => cls3 = refs.ambiguous_id,
+                            AmbiguityPolicy::Unclassified => cls3 = NAME_NONE,
+                        }
                     }
                 }
             }
@@ -753,7 +839,7 @@ fn classify_block(
             }
         }
 
-        if cls5 != NAME_NONE && read_len > five_art_length && !tie_break {
+        if refs.panel.is_none() && cls5 != NAME_NONE && read_len > five_art_length && !tie_break {
             let prefix = &blk.get(blk.recs[i].seq)[..five_art_length];
             if !refs.five_artificial_idx_map.contains_key(prefix) && !ext.contains_key(prefix) {
                 ext.insert(prefix.to_vec(), (cls5, left_trim_pos as u32));
@@ -761,6 +847,11 @@ fn classify_block(
         }
 
         // Trim the adapter by narrowing the spans; no bytes move.
+        if refs.pairs.is_some() && right_trim_pos < left_trim_pos {
+            cls5 = NAME_NONE;
+            cls3 = NAME_NONE;
+        }
+        right_trim_pos = right_trim_pos.max(left_trim_pos);
         blk.recs[i].seq = blk.recs[i].seq.slice(left_trim_pos, right_trim_pos);
         blk.recs[i].qual = blk.recs[i].qual.slice(left_trim_pos, right_trim_pos);
 
@@ -774,18 +865,15 @@ fn classify_block(
             );
             match result {
                 Some((ltrim, rtrim_end)) => {
-                    let orig_len = rec_now.seq.len as usize;
-                    let rtrim = orig_len - rtrim_end;
                     blk.recs[i].seq = rec_now.seq.slice(ltrim, rtrim_end);
                     blk.recs[i].qual = rec_now.qual.slice(ltrim, rtrim_end);
                     if trim_config.trim_name {
                         let raw = blk.get(blk.recs[i].name);
                         let keep = trim_end_len(raw);
-                        let new_len = blk.recs[i].seq.len as usize;
                         let mut buf = Vec::with_capacity(keep + 32);
                         buf.extend_from_slice(&raw[..keep]);
                         buf.extend_from_slice(
-                            format!(" |lowqual_trim:{}..{}", ltrim, new_len - rtrim).as_bytes(),
+                            format!(" |lowqual_trim:{}..{}", ltrim, rtrim_end).as_bytes(),
                         );
                         let s = blk.intern(&buf);
                         blk.recs[i].name = s;
@@ -803,6 +891,22 @@ fn classify_block(
             cls_out.push(Cls { five: cls5, three: cls3 });
         }
     }
+}
+
+#[inline]
+fn pair_sample(refs: &Refs, first: Cls, second: Cls, selected: u8, low: NameId) -> NameId {
+    let table = refs.pairs.as_ref().unwrap();
+    let mut sample = NAME_NONE;
+    for (mask, ends) in [(1, first), (2, second)] {
+        if selected & mask == 0 { continue; }
+        if ends.five == low { return low; }
+        if ends.five == refs.ambiguous_id || ends.three == refs.ambiguous_id { return refs.ambiguous_id; }
+        if let Some(&id) = table.get(&(ends.five, ends.three)) {
+            if sample != NAME_NONE && sample != id { return refs.ambiguous_id; }
+            sample = id;
+        }
+    }
+    sample
 }
 
 #[inline]
@@ -865,6 +969,14 @@ impl Device {
     /// `auto` only reaches for the GPU when the CPU variant index was not
     /// built, which is the regime where brute-force matching is the fallback.
     fn select(choice: &str, refs: &Refs, max_err: u32) -> Device {
+        if refs.panel.is_some() {
+            info!("Using fixed-layout barcode lookup");
+            return Device::default();
+        }
+        if refs.five_art_length > 16 {
+            // The wgpu kernel packs two bits per base in a 32-bit word.
+            return Device::default();
+        }
         let want_gpu = match choice {
             "cpu" => false,
             "gpu" => true,
@@ -880,7 +992,8 @@ impl Device {
 
         #[cfg(feature = "gpu")]
         {
-            match gpu::GpuMatcher::new(&refs.five_packed, max_err) {
+            let labels: Vec<_> = refs.five_packed_ids.iter().map(|id| refs.five_adapter_cls[*id as usize]).collect();
+            match gpu::GpuMatcher::with_labels(&refs.five_packed, &labels, max_err) {
                 Some(g) => {
                     info!(
                         "GPU anchored matcher active: {} ({} adapters, <= {} errors)",
@@ -916,7 +1029,7 @@ fn gpu_prefix_match(
     blk: &ReadBlock,
     packed: &mut Vec<u32>,
     raw: &mut Vec<u32>,
-    out: &mut Vec<NameId>,
+    out: &mut Vec<(NameId, bool)>,
 ) {
     let Some(g) = dev.gpu.as_ref() else { return };
     let l = refs.five_art_length;
@@ -937,11 +1050,12 @@ fn gpu_prefix_match(
     out.clear();
     out.reserve(blk.recs.len());
     for (i, &a) in raw.iter().enumerate() {
-        let unusable = packed[i] == u32::MAX;
+        let seq = blk.get(blk.recs[i].seq);
+        let unusable = packed[i] == u32::MAX && (seq.len() <= l || matcher::pack2bit(&seq[..l]).is_none());
         if unusable || a == gpu::NO_MATCH {
-            out.push(NAME_NONE);
+            out.push((NAME_NONE, false));
         } else {
-            out.push(refs.five_packed_ids[a as usize]);
+            out.push((refs.five_packed_ids[(a & 0x7fff_ffff) as usize], a >> 31 != 0));
         }
     }
 }
@@ -958,9 +1072,9 @@ struct WorkerState {
     #[cfg(feature = "gpu")]
     gpu_raw: Vec<u32>,
     #[cfg(feature = "gpu")]
-    gpu_pre1: Vec<NameId>,
+    gpu_pre1: Vec<(NameId, bool)>,
     #[cfg(feature = "gpu")]
-    gpu_pre2: Vec<NameId>,
+    gpu_pre2: Vec<(NameId, bool)>,
 }
 
 fn process_pair(
@@ -987,6 +1101,9 @@ fn process_pair(
             align_config.error_tolerance,
         );
     }
+    let merged: Vec<bool> = if pe && input_config.merge_pe {
+        blk2.recs.iter().map(|rec| rec.seq.is_empty()).collect()
+    } else { Vec::new() };
 
     #[cfg(feature = "gpu")]
     if dev.is_gpu() {
@@ -1000,9 +1117,9 @@ fn process_pair(
         );
     }
     #[cfg(feature = "gpu")]
-    let pre1: Option<&[NameId]> = if dev.is_gpu() { Some(&st.gpu_pre1) } else { None };
+    let pre1: Option<&[(NameId, bool)]> = if dev.is_gpu() { Some(&st.gpu_pre1) } else { None };
     #[cfg(not(feature = "gpu"))]
-    let pre1: Option<&[NameId]> = None;
+    let pre1: Option<&[(NameId, bool)]> = None;
 
     st.ext.clear();
     classify_block(
@@ -1032,9 +1149,9 @@ fn process_pair(
             );
         }
         #[cfg(feature = "gpu")]
-        let pre2: Option<&[NameId]> = if dev.is_gpu() { Some(&st.gpu_pre2) } else { None };
+        let pre2: Option<&[(NameId, bool)]> = if dev.is_gpu() { Some(&st.gpu_pre2) } else { None };
         #[cfg(not(feature = "gpu"))]
-        let pre2: Option<&[NameId]> = None;
+        let pre2: Option<&[(NameId, bool)]> = None;
 
         st.ext.clear();
         classify_block(
@@ -1043,7 +1160,7 @@ fn process_pair(
             &mut blk2,
             align_config,
             trim_config,
-            trim_config.qual_trim > 0 || trim_config.n_trim || trim_config.poly_trim.is_some(),
+            trim_config.trim_bool,
             &mut st.cls2,
             &mut st.ext,
             lowquality_id,
@@ -1052,8 +1169,11 @@ fn process_pair(
         );
 
         for i in 0..st.cls1.len() {
-            let is_merged = blk2.recs[i].seq.is_empty();
-            let cls = get_classification(st.cls1[i], st.cls2[i], idx_loc, is_merged);
+            let is_merged = merged.get(i).copied().unwrap_or(false);
+            if trim_config.discard_failed && (st.cls1[i].five == lowquality_id || (!is_merged && st.cls2[i].five == lowquality_id)) { continue; }
+            let cls = if refs.pairs.is_some() {
+                pair_sample(refs, st.cls1[i], st.cls2[i], idx_loc, lowquality_id)
+            } else { get_classification(st.cls1[i], st.cls2[i], idx_loc, is_merged) };
             if is_merged {
                 st.out
                     .push_record(files.id(cls, VAR_MERGED), &blk1, &blk1.recs[i]);
@@ -1067,7 +1187,10 @@ fn process_pair(
     } else {
         for i in 0..st.cls1.len() {
             let c = st.cls1[i];
-            let cls = if idx_loc & 0b1 == 0b1 && c.five != NAME_NONE {
+            if trim_config.discard_failed && c.five == lowquality_id { continue; }
+            let cls = if refs.pairs.is_some() {
+                pair_sample(refs, c, Cls::default(), idx_loc, lowquality_id)
+            } else if idx_loc & 0b1 == 0b1 && c.five != NAME_NONE {
                 c.five
             } else if idx_loc & 0b1 == 0b1 && c.three != NAME_NONE {
                 c.three
@@ -1145,7 +1268,16 @@ fn reader_thread(
     tx: SyncSender<ReadBlock>,
 ) -> std::io::Result<()> {
     let file = File::open(&path)?;
+    if file.metadata()?.len() == 0 { return Ok(()); }
     let mmap = Arc::new(unsafe { MmapOptions::new().map(&file)? });
+    if detect_codec(&path, &mmap) == Codec::Plain {
+        let mut cursor = 0;
+        while cursor < mmap.len() {
+            let blk = mapped_block(&mmap, &mut cursor, reads_per_unit)?;
+            if blk.is_empty() || tx.send(blk).is_err() { break; }
+        }
+        return Ok(());
+    }
 
     // BGZF records each member's compressed size in its header, so the members can be
     // located without inflating and then inflated concurrently. Plain gzip offers no
@@ -1207,15 +1339,14 @@ fn fastmap_five_art_idx(
         let art_seq = fa_map.0;
         let count = stat_artfical_length.entry(art_seq.len()).or_insert(1);
         *count += 1;
-        for (matcher, idx_id) in &idx_matchers {
-            if matcher.is_match(art_seq) {
-                five_artificial_idx_map.insert(fa_map.0.clone(), (*idx_id).clone());
-                break;
-            }
-        }
-        if !five_artificial_idx_map.contains_key(fa_map.0) {
-            five_artificial_idx_map.insert(fa_map.0.clone(), String::from("unknown"));
-        }
+        let mut hits = idx_matchers.iter().filter(|(matcher, _)| matcher.is_match(art_seq))
+            .map(|(_, label)| label.as_str());
+        let label = match hits.next() {
+            Some(first) if first == fa_map.1 || hits.clone().any(|name| name == fa_map.1) => fa_map.1.as_str(),
+            Some(first) if hits.all(|name| name == first) => first,
+            _ => "unknown",
+        };
+        five_artificial_idx_map.insert(art_seq.clone(), label.to_owned());
     }
 
     let mut max_count = 0;
@@ -1233,19 +1364,19 @@ fn fastmap_art_seed(
     artificial_map: &BTreeMap<Vec<u8>, String>,
     seed_len: usize,
     interner: &mut Interner,
-) -> BTreeMap<Vec<u8>, Vec<(NameId, u8)>> {
-    let mut art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, u8)>> = BTreeMap::new();
+) -> BTreeMap<Vec<u8>, Vec<(NameId, usize)>> {
+    let mut art_seed_map: BTreeMap<Vec<u8>, Vec<(NameId, usize)>> = BTreeMap::new();
     for (art_seq, id) in artificial_map.iter() {
-        if art_seq.len() <= seed_len {
+        let id = interner.intern(id);
+        if art_seq.len() < seed_len || seed_len == 0 {
             continue;
         }
-        let id = interner.intern(id);
-        for i in 0..art_seq.len() - seed_len {
+        for i in 0..=art_seq.len() - seed_len {
             let seed = &art_seq[i..i + seed_len];
             art_seed_map
                 .entry(seed.to_vec())
                 .or_default()
-                .push((id, i as u8));
+                .push((id, i));
         }
     }
     art_seed_map
@@ -1259,6 +1390,9 @@ fn proceed_artidx_map(
     seed_len: usize,
     error_tolerance: usize,
     ambiguity: AmbiguityPolicy,
+    index_start: Option<usize>,
+    index_errors: Option<usize>,
+    pair_file: Option<&str>,
     interner: &mut Interner,
 ) -> Result<Refs, std::io::Error> {
     debug!("run proceed_artidx_map");
@@ -1270,15 +1404,50 @@ fn proceed_artidx_map(
     let five_index_raw = readfa_to_btreemap(five_idx_fa);
     let three_index_raw = readfa_to_btreemap(three_idx_fa);
 
-    let (five_art_length, five_artificial_idx_str) =
-        fastmap_five_art_idx(&five_artificial_map, &five_index_raw);
+    let panel = panel::Panel::infer(&five_artificial_map, &five_index_raw, index_start, error_tolerance, index_errors, interner);
+    let reverse = |map: &BTreeMap<Vec<u8>, String>| map.iter()
+        .map(|(seq,id)| (seq.iter().rev().copied().collect::<Vec<_>>(),id.clone()))
+        .collect::<BTreeMap<_,_>>();
+    let three_panel = panel::Panel::infer(&reverse(&three_artificial_map), &reverse(&three_index_raw),
+        None, error_tolerance, index_errors, interner);
+    let mut pairs = None;
+    if let Some(path) = pair_file {
+        if panel.is_none() || three_panel.is_none() {
+            return Err(std::io::Error::other("barcode pairs require a fixed layout at each end"));
+        }
+        let mut table = HashMap::new();
+        for line in std::fs::read_to_string(path)?.lines().filter(|s| !s.trim().is_empty()) {
+            let fields: Vec<_> = line.split('\t').collect();
+            if fields.len() != 3 || !five_index_raw.values().any(|v| v == fields[0])
+                || !three_index_raw.values().any(|v| v == fields[1]) || fields[2].is_empty()
+                || fields[2].contains(['/', '\\', ':']) {
+                return Err(std::io::Error::other(format!("invalid barcode pair: {line}")));
+            }
+            let pair = (interner.intern(fields[0]), interner.intern(fields[1]));
+            if table.insert(pair, interner.intern(fields[2])).is_some() {
+                return Err(std::io::Error::other(format!("duplicate barcode pair: {line}")));
+            }
+        }
+        if table.is_empty() { return Err(std::io::Error::other("empty barcode pair table")); }
+        pairs = Some(table);
+    }
+    if panel.is_none() && (index_start.is_some() || index_errors.is_some()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "requested barcode settings require a common fixed-width 5-prime layout"));
+    }
+    let (five_art_length, five_artificial_idx_str) = if let Some(layout) = &panel {
+        (layout.length(), BTreeMap::new())
+    } else {
+        fastmap_five_art_idx(&five_artificial_map, &five_index_raw)
+    };
 
     // The 5' seed map has to be keyed by adapter ids, because the candidate loop
     // resolves each hit back to its adapter sequence. It used to be built from
     // `five_artificial_idx_str`, whose values are *index* ids from the index
     // FASTA, so the subsequent lookup into the adapter-id map never matched and
     // the whole error-tolerant branch was unreachable.
-    let five_art_seed_map = fastmap_art_seed(&five_artificial_map, seed_len, interner);
+    let five_art_seed_map = if panel.is_none() {
+        fastmap_art_seed(&five_artificial_map, seed_len, interner)
+    } else { BTreeMap::new() };
     let three_art_seed_map = fastmap_art_seed(&three_artificial_map, seed_len, interner);
 
     let five_artificial_idx_map: BTreeMap<Vec<u8>, NameId> = five_artificial_idx_str
@@ -1321,13 +1490,13 @@ fn proceed_artidx_map(
     // the alignment fallback is the better trade, which is also why cutadapt
     // caps its own index at three errors.
     const VARIANT_BUDGET: u64 = 8_000_000;
-    let five_variant_index = VariantIndex::build(
+    let five_variant_index = if panel.is_some() { None } else { VariantIndex::build(
         &indexable,
         &five_adapter_cls,
         five_art_length,
         error_tolerance,
         VARIANT_BUDGET,
-    );
+    ) };
 
     // Same adapters, same order, packed for the brute-force kernel.
     let mut five_packed: Vec<u32> = Vec::with_capacity(indexable.len());
@@ -1363,6 +1532,7 @@ fn proceed_artidx_map(
                 );
             }
         }
+        None if panel.is_some() => info!("Using inferred fixed-width 5' barcode layout"),
         None => info!(
             "No 5' adapter index built ({} anchored adapters, {} bp, {} errors): \
              falling back to alignment",
@@ -1393,6 +1563,9 @@ fn proceed_artidx_map(
     info!("Time elapsed in proceed_artidx_map() is: {:?}", start.elapsed());
 
     Ok(Refs {
+        panel,
+        three_panel,
+        pairs,
         five_artificial_idx_map,
         five_variant_index,
         five_adapter_cls,
@@ -1808,8 +1981,22 @@ mod tests {
 
 fn main() {
     env_logger::init();
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("inspect")){
+        if let Err(e)=layout::inspect(){eprintln!("segpe inspect: {e}");std::process::exit(1);}
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("layout")) {
+        if let Err(e) = layout::run() {
+            eprintln!("segpe layout: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let mut args = Args::parse();
+    if !(0.0..=8.0).contains(&args.min_complexity) || args.min_mean_q > 93 {
+        eprintln!("invalid QC threshold"); std::process::exit(1);
+    }
 
     if !Path::new(&args.pe1_fastq).exists() {
         error!("PE1 FASTQ file not found: {}", args.pe1_fastq);
@@ -1842,7 +2029,7 @@ fn main() {
     let mut interner = Interner::new();
     let lowquality_id = interner.intern("lowquality");
 
-    let refs = match proceed_artidx_map(
+    let mut refs = match proceed_artidx_map(
         &input_config.five_art_fa,
         &input_config.three_art_fa,
         &input_config.five_idx_fa,
@@ -1850,6 +2037,9 @@ fn main() {
         args.seed_len,
         args.error_tolerance as usize,
         AmbiguityPolicy::parse(&args.ambiguous),
+        args.five_index_start,
+        args.index_errors,
+        args.barcode_pairs.as_deref(),
         &mut interner,
     ) {
         Ok(r) => r,
@@ -1859,6 +2049,15 @@ fn main() {
         }
     };
 
+    if matches!(args.device.as_str(), "cuda" | "npu") {
+        let result = refs.panel.as_mut().ok_or_else(|| "accelerator requires a shared barcode layout".into())
+            .and_then(|panel| panel.enable_device(&args.device));
+        if let Err(e) = result {
+            eprintln!("{} initialization failed: {e}", args.device);
+            std::process::exit(1);
+        }
+        info!("{} barcode matching enabled", args.device);
+    }
     let trim_config = TrimConfig {
         qual_trim: args.qual_trim,
         n_trim: args.n_trim,
@@ -1866,7 +2065,10 @@ fn main() {
         ascii_offset: args.quality_ascii_offset,
         poly_trim: if args.poly_trim > 0 { Some(args.poly_trim) } else { None },
         trim_name: args.trim_name,
-        trim_bool: args.qual_trim > 0 || args.n_trim || args.poly_trim > 0,
+        min_mean_q: args.min_mean_q,
+        min_complexity: args.min_complexity,
+        discard_failed: args.discard_failed,
+        trim_bool: args.qual_trim > 0 || args.n_trim || args.poly_trim > 0 || args.min_mean_q > 0 || args.min_complexity > 0.0 || args.discard_failed,
     };
 
     let align_config = AlignConfig {

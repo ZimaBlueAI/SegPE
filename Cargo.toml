@@ -1,9 +1,9 @@
 [package]
 name = "segpe"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["BENM(Binxiao Feng) (c) ZimaBlueAI"]
-rust-version = "1.97.0"
+rust-version = "1.100.0"
 description = "a simple program for classifing and separating PE/SE FASTQ after removing adapters via adapter-index seq"
 keywords = ["fasta", "fa", "fastq", "fq", "adapter", "index", "seed", "fmindex", "cli", "sequence", "bio"]
 categories = ["algorithms", "hardware-support", "science", "text-processing"]
@@ -13,10 +13,12 @@ license = "MIT"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [package.metadata.docs.rs]
 # features = ["simd_neon"]
-# Intel x86 change to 
+# Intel x86 change to
 features = ["simd_avx2"]
 
 [features]
+default = ["mimalloc"]
+cuda = ["dep:cudarc"]
 # Optional GPU backend. Off by default: it only pays off for adapter sets too
 # large to index on the CPU (see src/gpu.rs). wgpu targets Vulkan on Linux and
 # Windows, DX12 on Windows and Metal on macOS, so one backend covers RTX-class
@@ -43,10 +45,11 @@ debug_size = []
 mca = []
 
 [dependencies]
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-11080", "dynamic-loading"] }
 # mimalloc replaces the system allocator. The pipeline performs ~30 heap
 # allocations per read pair; under glibc malloc those serialise on the arena
 # locks and cap thread scaling at ~4 threads. See [profile.release] below.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 regex = "1.10.3"
 memmap2 = "0.9.4"
 memchr = "2.7"

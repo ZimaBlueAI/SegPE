@@ -212,6 +212,9 @@ pub fn bounded_edit_distance(a: &[u8], b: &[u8], k: usize) -> Option<usize> {
     if n.abs_diff(m) > k {
         return None;
     }
+    if n == 0 || m == 0 {
+        return Some(n.max(m));
+    }
     if k == 0 {
         return if a == b { Some(0) } else { None };
     }
