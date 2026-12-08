@@ -227,25 +227,36 @@ pub fn boundary(
         else {
             continue;
         };
-        let mismatches = |tail: &[u8]| {
+        let tail_check = |tail: &[u8]| -> (usize, usize) {
             if tail.is_empty() {
-                return 0;
+                return (0, 0);
             }
-            adapters
-                .iter()
-                .flatten()
-                .filter_map(|adapter| adapter.get(..tail.len()))
-                .map(|prefix| prefix.iter().zip(tail).filter(|(x, y)| x != y).count())
-                .min()
-                .unwrap_or(tail.len())
+            let mut best = (tail.len(), tail.len());
+            for adapter in adapters.iter().flatten() {
+                if adapter.is_empty() {
+                    continue;
+                }
+                let cmp_len = adapter.len().min(tail.len());
+                let mm = adapter[..cmp_len]
+                    .iter()
+                    .zip(&tail[..cmp_len])
+                    .filter(|(x, y)| x != y)
+                    .count();
+                if mm < best.0 || (mm == best.0 && cmp_len > best.1) {
+                    best = (mm, cmp_len);
+                }
+            }
+            best
         };
-        let visible = a.len() + b.len() - 2 * n;
+        let (err_a, cmp_a) = tail_check(&a[n..]);
+        let (err_b, cmp_b) = tail_check(&b[n..]);
+        let visible = cmp_a + cmp_b;
         let allowed = if visible < 2 || require_exact_tails {
             0
         } else {
             1 + visible / 8
         };
-        let tail_errors = mismatches(&a[n..]) + mismatches(&b[n..]);
+        let tail_errors = err_a + err_b;
         if tail_errors <= allowed {
             let cost = errors + tail_errors;
             if cost < best {
@@ -343,5 +354,16 @@ mod tests {
         let adapters = [Some(b"AGATCGGAAGAGCTAGGCTA".to_vec())];
         assert_eq!(boundary(a, &b, 20, &adapters), Some(64));
         assert_eq!(boundary(a, &[b'G'; 64], 20, &adapters), None);
+    }
+
+    #[test]
+    fn trims_full_adapter_followed_by_polyg_tail() {
+        let insert = b"ACGTCCTACTGAGCTAGGTCGCTAACTGCAACGTTGCATGCTAGCATCGATCGATC";
+        let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
+        let a = [insert.as_slice(), adapter.as_slice(), &[b'G'; 30]].concat();
+        let rc: Vec<u8> = insert.iter().rev().map(|&v| complement(v)).collect();
+        let b = [rc.as_slice(), adapter.as_slice(), &[b'G'; 30]].concat();
+        let adapters = [Some(adapter.to_vec())];
+        assert_eq!(boundary(&a, &b, a.len(), &adapters), Some(insert.len()));
     }
 }

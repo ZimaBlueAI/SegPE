@@ -196,6 +196,24 @@ struct Args {
     /// Omit failed QC records from FASTQ; counts are retained in counts.tsv.
     #[arg(long)]
     discard_failed: bool,
+    /// Trim terminal homopolymer tails (A/C/G/T) of at least this length from payload ends. Zero disables.
+    #[arg(long, default_value_t = 0)]
+    poly_trim: usize,
+    /// Which end(s) to trim homopolymer tails from (3prime, 5prime, both).
+    #[arg(long, value_enum, default_value_t = crate::utils::PolyEnd::Both)]
+    poly_end: crate::utils::PolyEnd,
+    /// Sparse-error bridging mode for homopolymer trimming (off, conservative, aggressive).
+    #[arg(long, value_enum)]
+    poly_bridge: Option<crate::utils::PolyBridge>,
+    /// Merge overlapping paired-end payloads into a single consensus read (<label>_merged.fastq).
+    #[arg(long)]
+    merge_pe: bool,
+    /// Maximum mismatch percentage (0..=100) allowed in the PE overlap when --merge-pe is set.
+    #[arg(long, default_value_t = 10)]
+    merge_error_percent: u8,
+    /// Require a stricter PE overlap statistical threshold when --merge-pe is set.
+    #[arg(long)]
+    merge_conservative: bool,
 }
 
 const SYMBOLS: &[u8; 16] = b"-ACMGRSVTWYHKDBN";
@@ -731,7 +749,8 @@ fn entropy_of(values: impl Iterator<Item = u8>, len: usize) -> f64 {
 
 fn flush_chunk(stage: &Path, label: &str, mate: usize, buffer: &mut Vec<u8>) -> io::Result<()> {
     if !buffer.is_empty() {
-        let path = stage.join(format!("{}_{}.fastq", label, SOURCES[mate]));
+        let tag = if mate == 2 { "merged" } else { SOURCES[mate] };
+        let path = stage.join(format!("{}_{}.fastq", label, tag));
         File::options()
             .create(true)
             .append(true)
@@ -1119,7 +1138,7 @@ pub fn run() -> io::Result<()> {
             if !conflict {
                 if let Some(i) = scorer.classify(&reads[0].seq, &reads[0].qual) {
                     chosen = Some(&table[i]);
-                    boundaries[0] = 8;
+                    boundaries[0] = scorer.width();
                 }
             }
         } else if let Some(Some((i, ambiguous))) = literal.filter(|_| !conflict) {
@@ -1251,6 +1270,23 @@ pub fn run() -> io::Result<()> {
                 while r > l && rd.qual[r - 1] - 33 < a.trim_q {
                     r -= 1;
                 }
+                if a.poly_trim > 0 && r > l {
+                    let bridge = a.poly_bridge.unwrap_or(crate::utils::PolyBridge::Conservative);
+                    let ascii: Vec<u8> = rd.seq[l..r]
+                        .iter()
+                        .map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize])
+                        .collect();
+                    let mut pl = 0usize;
+                    let mut pr = ascii.len();
+                    if a.poly_end != crate::utils::PolyEnd::FivePrime {
+                        pr -= crate::utils::terminal_poly_slice(&ascii[pl..pr], true, a.poly_trim, bridge);
+                    }
+                    if a.poly_end != crate::utils::PolyEnd::ThreePrime {
+                        pl += crate::utils::terminal_poly_slice(&ascii[pl..pr], false, a.poly_trim, bridge);
+                    }
+                    l += pl;
+                    r = l + (pr - pl);
+                }
                 poor |= r - l < a.min_length
                     || (a.min_mean_q > 0
                         && rd.qual[l..r]
@@ -1292,25 +1328,84 @@ pub fn run() -> io::Result<()> {
         if !emitted {
             continue;
         }
-        for i in 0..2 {
-            if seen[i] {
-                let w = buffers.entry((label, i)).or_default();
-                let before = w.len();
-                let (l, r) = ranges[i];
-                let rd = &reads[i];
-                w.extend_from_slice(&rd.name);
-                w.push(b'\n');
-                w.extend(
-                    rd.seq[l..r].iter().map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize]),
-                );
-                w.extend_from_slice(b"\n+\n");
-                w.extend_from_slice(&rd.qual[l..r]);
-                w.push(b'\n');
-                buffered += w.len() - before;
-                if w.len() >= chunk_size {
-                    buffered -= w.len();
-                    flush_chunk(&stage, label, i, w)?;
-                    *w = Vec::new();
+        let mut did_merge = false;
+        if a.merge_pe && seen[0] && seen[1] && !a.keep_inline_barcodes && !poor && !simple && !conflict {
+            let (l1, r1) = ranges[0];
+            let (l2, r2) = ranges[1];
+            let s1: Vec<u8> = reads[0].seq[l1..r1]
+                .iter()
+                .map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize])
+                .collect();
+            let s2: Vec<u8> = reads[1].seq[l2..r2]
+                .iter()
+                .map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize])
+                .collect();
+            let q1 = &reads[0].qual[l1..r1];
+            let q2 = &reads[1].qual[l2..r2];
+            let mut rc_buf = Vec::with_capacity(s2.len());
+            let mut offsets = Vec::new();
+            crate::simd::reverse_complement_into(&s2, &mut rc_buf);
+            if let Some(offset) = crate::merge_offset(
+                &s1,
+                &rc_buf,
+                6,
+                1,
+                a.merge_error_percent,
+                a.merge_conservative,
+                &mut offsets,
+            ) {
+                let mut qual_rev = Vec::with_capacity(q2.len());
+                crate::simd::reverse_into(q2, &mut qual_rev);
+                let start = offset.max(0) as usize;
+                let skip = (-offset).max(0) as usize;
+                let end = s1.len().min((offset + rc_buf.len() as isize) as usize);
+                if start <= end && skip <= rc_buf.len() {
+                    let (mseq, mqual) = crate::utils::merge_pe_by_qual(
+                        &s1[..end],
+                        &rc_buf[skip..],
+                        &q1[..end],
+                        &qual_rev[skip..],
+                        start,
+                    );
+                    let w = buffers.entry((label, 2)).or_default();
+                    let before = w.len();
+                    w.extend_from_slice(&reads[0].name);
+                    w.extend_from_slice(b" merged\n");
+                    w.extend_from_slice(&mseq);
+                    w.extend_from_slice(b"\n+\n");
+                    w.extend_from_slice(&mqual);
+                    w.push(b'\n');
+                    buffered += w.len() - before;
+                    if w.len() >= chunk_size {
+                        buffered -= w.len();
+                        flush_chunk(&stage, label, 2, w)?;
+                        *w = Vec::new();
+                    }
+                    did_merge = true;
+                }
+            }
+        }
+        if !did_merge {
+            for i in 0..2 {
+                if seen[i] {
+                    let w = buffers.entry((label, i)).or_default();
+                    let before = w.len();
+                    let (l, r) = ranges[i];
+                    let rd = &reads[i];
+                    w.extend_from_slice(&rd.name);
+                    w.push(b'\n');
+                    w.extend(
+                        rd.seq[l..r].iter().map(|&m| b"NACMGRSVTWYHKDBN"[(m & 15) as usize]),
+                    );
+                    w.extend_from_slice(b"\n+\n");
+                    w.extend_from_slice(&rd.qual[l..r]);
+                    w.push(b'\n');
+                    buffered += w.len() - before;
+                    if w.len() >= chunk_size {
+                        buffered -= w.len();
+                        flush_chunk(&stage, label, i, w)?;
+                        *w = Vec::new();
+                    }
                 }
             }
         }

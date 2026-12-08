@@ -989,28 +989,121 @@ pub trait LowQualityControlTrait {
 
 pub struct LowQualityControlTrimmer;
 
-fn terminal_poly(mut bases: impl Iterator<Item = u8>, minimum: usize, bridge: PolyBridge) -> usize {
-    let Some(base) = bases.next().map(|b| b.to_ascii_uppercase()).filter(|&b| is_acgt(b)) else {
+/// Detect a terminal homopolymer tail for any base (A/C/G/T) starting from the
+/// front of `bases` (pass `.iter().rev().copied()` for 3' end, `.iter().copied()` for 5' end).
+///
+/// - `PolyBridge::Off`: pure contiguous run (`>= minimum`).
+/// - `PolyBridge::Conservative`: allows sparse sequencing errors (up to 1 mismatch
+///   per 8 bases, max 5 mismatches, including a 1-base tip error) when needed to
+///   reach `minimum`, but stops once an uninterrupted outer run already qualifies
+///   (`>= minimum`) to protect adjacent template sequence.
+/// - `PolyBridge::Aggressive`: full density-tolerant homopolymer scan across
+///   sparse interruptions (1 mismatch per 8 bases, max 5 mismatches, requiring
+///   >= 2 consecutive matching bases to cross an interruption, or >= 3 after an
+///   already-qualifying outer run).
+pub(crate) fn terminal_poly_slice(seq: &[u8], from_end: bool, minimum: usize, bridge: PolyBridge) -> usize {
+    if minimum == 0 || seq.len() < minimum {
         return 0;
-    };
-    let mut run = 1;
-    for b in bases.by_ref() {
-        if b.to_ascii_uppercase() == base {
-            run += 1;
-            continue;
+    }
+    let get = |idx: usize| -> u8 {
+        if from_end {
+            seq[seq.len() - 1 - idx].to_ascii_uppercase()
+        } else {
+            seq[idx].to_ascii_uppercase()
         }
-        // Once the outer run qualifies on its own, require stronger evidence
-        // before crossing a possible template boundary.
-        if is_acgt(b.to_ascii_uppercase()) && bridge.can_cross(run, minimum) {
-            let inner = bases.take_while(|b| b.to_ascii_uppercase() == base).count();
-            let min_inner = if run >= minimum { 3 } else { 1 };
-            if inner >= min_inner && run + inner >= minimum {
-                return run + inner + 1;
+    };
+    let tip = get(0);
+    // Pure contiguous outer run of the tip base (fast path for all modes).
+    let mut outer = 0usize;
+    if is_acgt(tip) {
+        while outer < seq.len() && get(outer) == tip {
+            outer += 1;
+        }
+    }
+    match bridge {
+        PolyBridge::Off => return if outer >= minimum { outer } else { 0 },
+        PolyBridge::Conservative if outer >= minimum => return outer,
+        _ => {}
+    }
+
+    // Generalized density-tolerant scan for any candidate homopolymer base (A/C/G/T)
+    // appearing at the tip (pos 0) or immediately inside a 1-base tip miscall (pos 1).
+    const MAX_MISMATCH: usize = 5;
+    const ONE_MM_PER: usize = 8;
+    let mut candidates = [0u8; 2];
+    let mut n_cand = 0usize;
+    if is_acgt(tip) {
+        candidates[n_cand] = tip;
+        n_cand += 1;
+    }
+    if seq.len() >= 2 {
+        let next = get(1);
+        if is_acgt(next) && next != tip {
+            candidates[n_cand] = next;
+            n_cand += 1;
+        }
+    }
+
+    let mut best_overall = if outer >= minimum { outer } else { 0 };
+    for &base in &candidates[..n_cand] {
+        let mut matches = 0usize;
+        let mut mismatches = 0usize;
+        let mut cur_run = 0usize;
+        let mut best_trim = 0usize;
+        let mut outer_qualified = false;
+        for idx in 0..seq.len() {
+            let b = get(idx);
+            let total = idx + 1;
+            if b == base {
+                matches += 1;
+                cur_run += 1;
+                if mismatches == 0 && matches >= minimum {
+                    outer_qualified = true;
+                }
+                if matches >= minimum && mismatches * ONE_MM_PER <= total {
+                    let min_inner = if mismatches == 0 {
+                        1
+                    } else if outer_qualified {
+                        3
+                    } else if best_trim == 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    if cur_run >= min_inner {
+                        best_trim = total;
+                    }
+                }
+            } else if is_acgt(b) {
+                // In Conservative mode, stop once we already have a qualifying prefix
+                // and hit an interruption after an already-qualifying outer run.
+                if bridge == PolyBridge::Conservative && outer_qualified {
+                    break;
+                }
+                cur_run = 0;
+                mismatches += 1;
+                if mismatches > MAX_MISMATCH {
+                    break;
+                }
+                if mismatches > 2 && mismatches * ONE_MM_PER > total + 16 {
+                    break;
+                }
+            } else {
+                // Non-ACGT (e.g. 'N') terminates the homopolymer scan.
+                break;
             }
         }
-        break;
+        if best_trim > best_overall {
+            best_overall = best_trim;
+        }
     }
-    if run >= minimum { run } else { 0 }
+    best_overall
+}
+
+#[cfg(test)]
+fn terminal_poly(bases: impl Iterator<Item = u8>, minimum: usize, bridge: PolyBridge) -> usize {
+    let buf: Vec<u8> = bases.collect();
+    terminal_poly_slice(&buf, false, minimum, bridge)
 }
 
 fn quality_prefix(qualities: &[u8], width: usize, cutoff: u8, offset: u8) -> usize {
@@ -1216,6 +1309,20 @@ mod qc_tests {
         assert_eq!(trimmer.trim_low_quality(seq,&qual,&policy(PolyUnresolved::Keep),None),Some((0,seq.len())));
         assert_eq!(trimmer.trim_low_quality(seq,&qual,&policy(PolyUnresolved::Trim),None),Some((0,seq.len()-15)));
     }
+
+    #[test]
+    fn generalized_homopolymer_handles_tip_and_internal_errors_for_all_bases() {
+        // Works uniformly for G, A, T, C under Conservative and Aggressive
+        assert_eq!(terminal_poly_slice(b"ACGTACGTGGGGGGGGGGGGGGGGGGGGGGGGA", true, 10, PolyBridge::Conservative), 25);
+        assert_eq!(terminal_poly_slice(b"ACGTACGTGGGGGGGGAGGGGGGTGGGGGGGG", true, 10, PolyBridge::Conservative), 24);
+        assert_eq!(terminal_poly_slice(b"ACGTACGTGGGGGGGGGGGGGGAGGGGGGG", true, 10, PolyBridge::Conservative), 22);
+        // Same generalized behavior for Poly-A (e.g. RNA-seq) and Poly-T
+        assert_eq!(terminal_poly_slice(b"ACGTCGTCAAAAAAAAGAAAAAACAAAAAAAT", true, 10, PolyBridge::Conservative), 24);
+        assert_eq!(terminal_poly_slice(b"ACGTACGATTTTTTTTTTTTTCTTTTTTTG", true, 10, PolyBridge::Conservative), 22);
+        // Natural 5-base tail and GC-rich CpG island must NOT be trimmed
+        assert_eq!(terminal_poly_slice(b"ACGTACGTACGTACGTGGGGG", true, 10, PolyBridge::Conservative), 0);
+        assert_eq!(terminal_poly_slice(b"ACGTACGTGCGCGCGCGCGCGCGCGCGC", true, 10, PolyBridge::Conservative), 0);
+    }
 }
 
 impl LowQualityControlTrait for LowQualityControlTrimmer {
@@ -1246,9 +1353,9 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
                 } else {
                     let tail = &seq[left..right];
                     right -= match trim_config.poly_unresolved {
-                        PolyUnresolved::Single => terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_bridge),
+                        PolyUnresolved::Single => terminal_poly_slice(tail, true, run, trim_config.poly_bridge),
                         PolyUnresolved::QualityPrefix | PolyUnresolved::QualityTransition => {
-                            let n = terminal_poly(tail.iter().rev().copied(),run,trim_config.poly_bridge);
+                            let n = terminal_poly_slice(tail, true, run, trim_config.poly_bridge);
                             tail.len()-quality_g_cut(tail,&qual[left..right],tail.len()-n,trim_config)
                         }
                         PolyUnresolved::Trim => poly_candidate(tail,run,trim_config.poly_bridge).map_or(0,|(n,_)|n),
@@ -1257,7 +1364,7 @@ impl LowQualityControlTrait for LowQualityControlTrimmer {
                 }
             }
             if trim_config.poly_end != PolyEnd::ThreePrime {
-                left += terminal_poly(seq[left..right].iter().copied(), run, trim_config.poly_bridge);
+                left += terminal_poly_slice(&seq[left..right], false, run, trim_config.poly_bridge);
             }
         }
         if trim_config.min_mean_q > 0 {

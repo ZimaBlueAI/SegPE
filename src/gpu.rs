@@ -10,9 +10,9 @@
 //! a few thousand barcodes it stops fitting, and the brute-force scan is what
 //! remains. That scan is embarrassingly parallel and is what this module runs.
 //!
-//! One wgpu backend covers all the targets of interest: Vulkan on Linux
-//! (RTX-class cards and GB10), Vulkan or DX12 on Windows, Metal on Apple
-//! silicon. Everything falls back to the CPU when no adapter is available.
+//! One wgpu backend covers all supported targets: Vulkan on Linux,
+//! Vulkan or DX12 on Windows, and Metal on macOS. Everything falls back to
+//! the CPU when no adapter is available.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;

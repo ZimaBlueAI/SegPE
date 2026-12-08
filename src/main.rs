@@ -184,9 +184,9 @@ struct Args {
     #[arg(long, value_enum, default_value_t = PolyEnd::Both, help_heading = "Homopolymer tails")]
     poly_end: PolyEnd,
 
-    /// Bridge one interruption only when needed (conservative), or also extend qualifying tails (aggressive).
-    #[arg(long, value_enum, default_value_t = PolyBridge::Off, conflicts_with = "poly_interrupted", help_heading = "Homopolymer tails")]
-    poly_bridge: PolyBridge,
+    /// Bridge sparse interruptions in homopolymer tails: off (pure run), conservative (default when --poly-trim > 0), or aggressive.
+    #[arg(long, value_enum, help_heading = "Homopolymer tails")]
+    poly_bridge: Option<PolyBridge>,
 
     /// Use high-quality opposite-mate support to refine a 3' poly boundary on unmerged pairs.
     #[arg(long, requires = "pe2_fastq", help_heading = "Homopolymer tails")]
@@ -236,6 +236,14 @@ struct Args {
     /// auto/cpu, wgpu (gpu), or fixed-layout barcode acceleration (cuda/npu).
     #[arg(long, default_value = "auto", value_parser = ["auto","cpu","gpu","cuda","npu"])]
     device: String,
+
+    /// NPU execution backend when --device npu is enabled.
+    #[arg(long, default_value = "auto", value_parser = ["auto","ascend-acl","ascend-torch","qnn","onnx-dml","cuda","onnx-cpu","cpu"])]
+    npu_backend: String,
+
+    /// Matrix precision for NPU GEMM (int8 recommended for quantized NPU backends).
+    #[arg(long, default_value = "int8", value_parser = ["int8","fp16","fp32"])]
+    npu_precision: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +415,8 @@ struct Refs {
     /// adapter id -> adapter sequence, indexed by interned id.
     five_seq_by_id: Vec<Option<Vec<u8>>>,
     three_seq_by_id: Vec<Option<Vec<u8>>>,
+    /// Unique 5' prefixes (12..=20 bp) of 3' adapters for internal full-readthrough scanning.
+    three_internal_prefixes: Vec<Vec<u8>>,
     five_art_length: usize,
     /// Label given to adapters that carry no recognisable index sequence.
     unknown_id: NameId,
@@ -571,7 +581,7 @@ fn merge_pe(blk1: &mut ReadBlock, blk2: &mut ReadBlock, seed_length: usize, erro
 
 /// Find the longest supported ungapped overlap. End seeds also detect
 /// read-through where R2 begins to the left of R1 after reverse complementation.
-fn merge_offset(
+pub(crate) fn merge_offset(
     a: &[u8],
     b: &[u8],
     seed: usize,
@@ -733,6 +743,138 @@ enum PairedTrim {
     Boundary(usize),
     NoSupport,
     Unavailable,
+}
+
+/// Scan `seq[left_bound..]` for an internal occurrence of a declared 3' adapter
+/// prefix (12..=20 bp) within `et` edits, returning the leftmost valid start.
+/// Uses pigeonhole disjoint seeds with SIMD `memmem` so reads with no adapter
+/// incur minimal overhead.
+fn find_internal_three_adapter(
+    seq: &[u8],
+    left_bound: usize,
+    prefixes: &[Vec<u8>],
+    et: usize,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for prefix in prefixes {
+        let plen = prefix.len();
+        if seq.len() < left_bound + plen {
+            continue;
+        }
+        let parts = (et + 1).min(plen / 4).max(1);
+        let seg = plen / parts;
+        for p in 0..parts {
+            let off = p * seg;
+            let seed = &prefix[off..off + seg];
+            let search_start = left_bound + off;
+            let search_end = seq.len() - (plen - off - seg);
+            if search_start >= search_end {
+                continue;
+            }
+            for hit in memchr::memmem::find_iter(&seq[search_start..search_end], seed) {
+                let start = search_start + hit - off;
+                if let Some(cur) = best {
+                    if start >= cur {
+                        break;
+                    }
+                }
+                if bounded_edit_distance(prefix, &seq[start..start + plen], et).is_some() {
+                    best = Some(start);
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Probe the 3' region around `exposed_end` (after 3' poly-G/quality trimming)
+/// for a partial 3' adapter, including adapters whose G-rich 3' end merged into
+/// the trimmed poly-G tail (e.g. `AGATC|GGAAG|GGGG...`).
+fn find_suffix_three_adapter(
+    full_seq: &[u8],
+    exposed_end: usize,
+    refs: &Refs,
+    seed_len: usize,
+    et: usize,
+) -> Option<usize> {
+    if refs.three_artificial_len == 0 || exposed_end == 0 {
+        return None;
+    }
+    let mut best_pos = exposed_end;
+    // 1. Standard suffix-anchored probe at `exposed_end`
+    if exposed_end >= seed_len {
+        let seq = &full_seq[..exposed_end];
+        let mut best_d = usize::MAX;
+        let mut done = false;
+        for j in 0..1 + et {
+            if exposed_end < seed_len + j {
+                continue;
+            }
+            let seed = &seq[exposed_end - seed_len - j..exposed_end - j];
+            let Some(candidates) = refs.three_art_seed_map.get(seed) else {
+                continue;
+            };
+            for &(map_id3, pos) in candidates {
+                let Some(art_seq) = refs.three_seq_by_id[map_id3 as usize].as_ref() else {
+                    continue;
+                };
+                let pos = pos as usize;
+                let overlapping_len = pos + seed_len + j;
+                if overlapping_len >= seed_len
+                    && overlapping_len <= art_seq.len()
+                    && exposed_end > overlapping_len
+                {
+                    let cand = &seq[exposed_end - overlapping_len..];
+                    if let Some(d) = bounded_edit_distance(&art_seq[0..overlapping_len], cand, et) {
+                        let trim_pos = exposed_end - overlapping_len;
+                        if d < best_d || (d == 0 && trim_pos < best_pos) {
+                            best_d = d;
+                            best_pos = trim_pos;
+                            done = d == 0;
+                        }
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    // 2. Boundary-straddling check: a declared 3' adapter prefix (>= seed_len)
+    //    starting before `exposed_end` whose G-rich tail was absorbed into poly-G.
+    for art_seq in refs.three_seq_by_id.iter().flatten() {
+        let min_ov = seed_len.max(6);
+        if art_seq.len() < min_ov || full_seq.len() < min_ov {
+            continue;
+        }
+        let max_back = art_seq.len().min(exposed_end);
+        let start_lo = exposed_end - max_back;
+        for start in start_lo..exposed_end {
+            if start >= best_pos {
+                break;
+            }
+            let avail = (full_seq.len() - start).min(art_seq.len());
+            if avail < min_ov {
+                continue;
+            }
+            // Match the longest prefix of `art_seq` that reaches at least `exposed_end`
+            // (and at least `min_ov` bases), allowing up to `et` substitutions when >= 10 bp.
+            let need = (exposed_end - start).max(min_ov).min(avail);
+            let allowed = if need >= 10 { et } else { 0 };
+            let mm = art_seq[..need]
+                .iter()
+                .zip(&full_seq[start..start + need])
+                .filter(|(a, b)| a != b)
+                .take(allowed + 1)
+                .count();
+            if mm <= allowed {
+                best_pos = start;
+                break;
+            }
+        }
+    }
+    (best_pos < exposed_end).then_some(best_pos)
 }
 
 fn classify_block(
@@ -923,6 +1065,22 @@ fn classify_block(
         if let Some(&PairedTrim::Boundary(end)) = pair_boundaries.get(i) {
             right_trim_pos = end.min(read_len);
             found3 = end < read_len;
+            // Even when PE overlap found a boundary (e.g. chimeric sequence downstream
+            // of an adapter dimer), scan inside `left_trim_pos..right_trim_pos` for a
+            // full 3' adapter prefix so internal/pos-0 adapter dimers are never missed.
+            if refs.three_panel.is_none() && !refs.three_internal_prefixes.is_empty() {
+                if let Some(int_pos) = find_internal_three_adapter(
+                    &blk.get(rec.seq)[..right_trim_pos],
+                    left_trim_pos,
+                    &refs.three_internal_prefixes,
+                    et,
+                ) {
+                    if int_pos < right_trim_pos {
+                        found3 = true;
+                        right_trim_pos = int_pos;
+                    }
+                }
+            }
         } else if let Some(panel) = &refs.three_panel {
             let seq = blk.get(rec.seq);
             simd::reverse_into(&seq[read_len.saturating_sub(panel.length() + et)..], &mut reversed);
@@ -1003,6 +1161,21 @@ fn classify_block(
                     break;
                 }
             }
+            // Also scan internally for a full 3' adapter prefix (catches short inserts
+            // where the read extends past the 3' adapter into poly-G or downstream bases).
+            if !refs.three_internal_prefixes.is_empty() {
+                if let Some(int_pos) = find_internal_three_adapter(
+                    blk.get(rec.seq),
+                    left_trim_pos,
+                    &refs.three_internal_prefixes,
+                    et,
+                ) {
+                    if int_pos < right_trim_pos {
+                        found3 = true;
+                        right_trim_pos = int_pos;
+                    }
+                }
+            }
         }
 
         if index_map_bool && found3 && !refs.three_index_map.is_empty() {
@@ -1069,7 +1242,41 @@ fn classify_block(
                     .filter(|_| right_trim_pos == read_len).and_then(|e| e.checked_sub(left_trim_pos)),
             );
             match result {
-                Some((ltrim, rtrim_end)) => {
+                Some((ltrim, mut rtrim_end)) => {
+                    // If 3' poly/quality trimming shortened the read and no 3' adapter was
+                    // found yet, re-check the newly exposed 3' suffix for a partial 3' adapter
+                    // (e.g. [INSERT][partial 3' adapter][poly-G tail]).
+                    if !found3
+                        && rtrim_end < rec_now.seq.len as usize
+                        && refs.three_artificial_len > 0
+                        && refs.three_panel.is_none()
+                    {
+                        let full_from_ltrim = &blk.get(rec_now.seq)[ltrim..];
+                        if let Some(rel_cut) = find_suffix_three_adapter(
+                            full_from_ltrim,
+                            rtrim_end - ltrim,
+                            refs,
+                            seed_len,
+                            et,
+                        ) {
+                            rtrim_end = ltrim + rel_cut;
+                        }
+                    }
+                    if rtrim_end <= ltrim || (rtrim_end - ltrim) < trim_config.length_offset {
+                        if rtrim_end <= ltrim
+                            && trim_config.length_offset == 0
+                            && trim_config.min_mean_q == 0
+                            && trim_config.min_complexity == 0.0
+                        {
+                            blk.recs[i].seq = rec_now.seq.slice(0, 0);
+                            blk.recs[i].qual = rec_now.qual.slice(0, 0);
+                        }
+                        cls_out.push(Cls {
+                            five: lowquality_id,
+                            three: lowquality_id,
+                        });
+                        continue;
+                    }
                     blk.recs[i].seq = rec_now.seq.slice(ltrim, rtrim_end);
                     blk.recs[i].qual = rec_now.qual.slice(ltrim, rtrim_end);
                     if trim_config.trim_name {
@@ -1086,6 +1293,16 @@ fn classify_block(
                     cls_out.push(Cls { five: cls5, three: cls3 });
                 }
                 None => {
+                    // When --min-length 0 and no post-trim filter failed, a read trimmed
+                    // completely (e.g. 56bp all-G tail under --poly-trim 10) must be
+                    // truncated to empty rather than emitted untrimmed into output FASTQ.
+                    if trim_config.length_offset == 0
+                        && trim_config.min_mean_q == 0
+                        && trim_config.min_complexity == 0.0
+                    {
+                        blk.recs[i].seq = rec_now.seq.slice(0, 0);
+                        blk.recs[i].qual = rec_now.qual.slice(0, 0);
+                    }
                     cls_out.push(Cls {
                         five: lowquality_id,
                         three: lowquality_id,
@@ -1333,7 +1550,6 @@ fn process_pair(
 
     let pair_boundaries: Vec<_> = if pe && refs.three_artificial_len > 0
         && refs.three_panel.is_none() && refs.three_index_map.is_empty() {
-        let max_tail = refs.three_seq_by_id.iter().flatten().map(Vec::len).max().unwrap_or(0).min(48);
         blk1.recs.iter().zip(&blk2.recs).enumerate().map(|(i, (a, b))| {
             // The consensus already ends at the R2 5' coordinate. An unmerged
             // pair still supplies ordinary physical evidence for read-through.
@@ -1341,6 +1557,7 @@ fn process_pair(
                 return PairedTrim::Boundary(a.seq.len as usize);
             }
             let (left,right) = (blk1.get(a.seq), blk2.get(b.seq));
+            let max_tail = left.len().max(right.len());
             match readthrough::boundary(left,right,max_tail,&refs.three_seq_by_id) {
                 Some(end) => PairedTrim::Boundary(end),
                 // A tested pair with no supported boundary is not missing evidence
@@ -1796,6 +2013,14 @@ fn proceed_artidx_map(
             three_seq_by_id[nid as usize] = Some(seq.clone());
         }
     }
+    let mut three_internal_prefixes: Vec<Vec<u8>> = three_seq_by_id
+        .iter()
+        .flatten()
+        .filter(|s| s.len() >= 12)
+        .map(|s| s[..s.len().min(20)].to_vec())
+        .collect();
+    three_internal_prefixes.sort_unstable();
+    three_internal_prefixes.dedup();
 
     info!("valid five_artificial_idx_map number: {}", five_artificial_idx_map.len());
     info!("valid five_index_map number: {}", five_index_map.len());
@@ -1819,6 +2044,7 @@ fn proceed_artidx_map(
         three_art_seed_map,
         five_seq_by_id,
         three_seq_by_id,
+        three_internal_prefixes,
         five_art_length,
         unknown_id,
         ambiguous_id,
@@ -2302,7 +2528,15 @@ fn parse_terminal_quality(value: &str) -> Result<(u8, u8), String> {
 
 impl Args {
     fn effective_poly_bridge(&self) -> PolyBridge {
-        if self.poly_interrupted { PolyBridge::Aggressive } else { self.poly_bridge }
+        if self.poly_interrupted {
+            PolyBridge::Aggressive
+        } else if let Some(b) = self.poly_bridge {
+            b
+        } else if self.poly_trim > 0 {
+            PolyBridge::Conservative
+        } else {
+            PolyBridge::Off
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -2313,14 +2547,16 @@ impl Args {
         if self.poly_mate && (self.poly_trim == 0 || self.pe2_fastq.is_empty()) {
             return Err("--poly-mate requires a positive --poly-trim and paired FASTQ".into());
         }
+        if self.poly_interrupted && self.poly_bridge.is_some() {
+            return Err("--poly-interrupted conflicts with --poly-bridge".into());
+        }
         if self.qual_truncate_q.is_some() && self.qual_window == 0 {
             return Err("--qual-truncate-q requires a positive --qual-truncate-window".into());
         }
         if self.qual_window > 0 && self.qual_truncate_q.unwrap_or(self.qual_trim.1) == 0 {
             return Err("--qual-truncate-window requires a positive 3-prime quality cutoff in --qual-trim or --qual-truncate-q".into());
         }
-        let poly_bridge = self.effective_poly_bridge();
-        if self.poly_trim == 0 && (poly_bridge != PolyBridge::Off || self.poly_end != PolyEnd::Both) {
+        if self.poly_trim == 0 && (self.poly_bridge.is_some() || self.poly_interrupted || self.poly_end != PolyEnd::Both) {
             return Err("--poly-bridge and --poly-end require a positive --poly-trim".into());
         }
         if self.poly_end == PolyEnd::FivePrime && (self.poly_mate || self.poly_unresolved != PolyUnresolved::Single) {
@@ -2414,6 +2650,12 @@ fn main() {
     };
 
     if matches!(args.device.as_str(), "cuda" | "npu") {
+        if args.device == "npu" {
+            if args.npu_backend != "auto" {
+                std::env::set_var("SEGPE_NPU_BACKEND", &args.npu_backend);
+            }
+            std::env::set_var("SEGPE_NPU_PRECISION", &args.npu_precision);
+        }
         let result = refs.panel.as_mut().ok_or_else(|| "accelerator requires a shared barcode layout".into())
             .and_then(|panel| panel.enable_device(&args.device));
         if let Err(e) = result {

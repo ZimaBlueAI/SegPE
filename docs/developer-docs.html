@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SegPE 0.2.4 用户与开发者指南 — BMC / Oxford Bioinformatics Style</title>
+<title>SegPE 用户与开发者指南 — Developer Documentation (v0.2.5 / v0.2.4 / v0.2.3)</title>
 <style>
 :root {
   color-scheme: light;
@@ -258,19 +258,701 @@ figure.pub-figure figcaption {
   <div class="version-nav" role="region" aria-label="Document options">
     <div class="journal-meta">
       <span><strong>TYPE:</strong> DEVELOPER GUIDE &amp; BENCHMARK</span>
-      <span><strong>DATE:</strong> 2026-12-05</span>
+      <span id="meta-date"><strong>DATE:</strong> 2026-12-09</span>
       <span><strong>AUTHOR:</strong> ZimaBlueAI · SegPE</span>
-      <span><strong>VERSION:</strong> v0.2.4 (de5b17d)</span>
+      <span id="meta-version"><strong>VERSION:</strong> v0.2.5</span>
     </div>
     <div class="controls">
       <label for="version-select" id="version-label">版本</label>
-      <select id="version-select"><option value="024">0.2.4</option><option value="023">0.2.3</option></select>
+      <select id="version-select"><option value="025" selected>0.2.5</option><option value="024">0.2.4</option><option value="023">0.2.3</option></select>
       <label for="language-select" id="language-label">语言</label>
       <select id="language-select"><option value="zh">中文</option><option value="en">English</option></select>
       <button class="print-btn" type="button" onclick="window.print()">Print / PDF</button>
     </div>
   </div>
-  <div id="v024" data-version="024">
+  <div id="v025" data-version="025">
+    <div id="v025-zh" data-language="zh" lang="zh-CN">
+      <header>
+        <div>SegPE 0.2.5</div>
+        <h1>用户与开发者指南</h1>
+        <p>异构算力加速（CPU SIMD / CUDA / Metal / NPU）、精确接头与同聚物修剪、通用 <code>layout</code> 架构与跨平台性能基准</p>
+      </header>
+      <nav aria-label="目录">
+        <a href="#v025-zh-overview">核心更新</a>
+        <a href="#v025-zh-cli">CLI 与构建</a>
+        <a href="#v025-zh-arch">异构硬件与 NPU 算子</a>
+        <a href="#v025-zh-bench">跨平台纯速度基准</a>
+      </nav>
+
+      <section id="v025-zh-overview">
+        <h2>1. SegPE 0.2.5 核心能力更新</h2>
+        <ul>
+          <li><strong>三阶段精确 3' 接头与同聚物修剪流水线</strong>：结合双端重叠推断（<code>paired_readthrough_boundaries</code>）、全读段内部精确/容错接头扫描（pigeonhole 种子 + 有界编辑距离，同步覆盖嵌合/位置 0 接头二聚体）及修剪后暴露末端的二次部分接头探测；同聚物修剪推广至 <code>A/C/G/T</code> 全碱基，支持 <code>--poly-end (3prime|5prime|both)</code>、<code>--poly-bridge (off|conservative|aggressive)</code> 及 <code>--min-length 0</code> 下的空读段规范化截断。</li>
+          <li><strong>通用 <code>segpe layout</code> 流水线增强</strong>：
+            <ul>
+              <li><code>--isolated-phred-rescue</code> 泛化支持统一长度 <code>4..=10 nt</code> 字面量 R1 前缀条码，<code>--auto-readthrough-adapter</code> 同时支持直接序列字符串与 <code>file:&lt;path&gt;</code> FASTA 文件输入。</li>
+              <li>原生新增 <code>--merge-pe</code>（<code>--merge-error-percent</code>、<code>--merge-conservative</code>，合并读段输出为 <code>&lt;label&gt;_merged.fastq</code>，未合并读段保留至 <code>&lt;label&gt;_R1/R2.fastq</code>）与 <code>--poly-trim</code>（<code>--poly-end</code>、<code>--poly-bridge</code>），按“分样与 UMI 剥离 → 质量与同聚物修剪 → 双端共识合并”顺序单遍执行。</li>
+            </ul>
+          </li>
+          <li><strong>多平台异构硬件统一加速（<code>--device auto|cpu|gpu|npu</code>）</strong>：支持 x86_64 AVX2 / ARM64 NEON SIMD、NVIDIA CUDA（桌面级与统一内存架构 GPU）、Apple Metal、Ascend ACL 原生 C++ INT8 Cube 算子与 ONNX Runtime / QNN 后端；所有后端遵循统一的无偏差精确判定合约（<code>Exact = YES</code>，含 <code>d=2</code> 邻域平局复核），与 CPU 参考结果逐读段完全一致。</li>
+        </ul>
+      </section>
+
+      <section id="v025-zh-cli">
+        <h2>2. 常用 CLI 入口与编译指南</h2>
+        <h3>2.1 编译</h3>
+        <pre><code># 标准 Release 构建（内置 x86_64 AVX2 / ARM64 NEON 与原生动态加载框架）
+cargo build --release --locked
+
+# 启用 CUDA GPU 加速
+cargo build --release --features gpu
+
+# 编译 Ascend ACL 原生 C++ NPU 共享库（生成 libsegpe_ascend_acl.so）
+bash native/build_ascend_acl.sh
+
+# 运行全套单元测试与端到端回归测试
+cargo test --locked
+python3 scripts/check_pe.py ./target/release/segpe /tmp/segpe_check</code></pre>
+
+        <h3>2.2 常用命令行示例</h3>
+        <pre><code># 1. 经典 PE/SE 接头与 polyG/polyX 修剪
+segpe --five-art-fa empty.fa --three-art-fa adapters.fa --five-idx-fa empty.fa \
+  --pe1-fastq R1.fastq.gz --pe2-fastq R2.fastq.gz \
+  --seed-len 6 --error-tolerance 1 --poly-trim 10 --poly-end 3prime \
+  --device auto -n 8 -o out_trim
+
+# 2. 任意 4..=10 nt 条码 + Phred 孤立错配救援 + 读穿锚点
+segpe layout --inputs inputs_SE.tsv --samples samples.tsv \
+  --errors 0 --isolated-phred-rescue strict \
+  --auto-readthrough-adapter file:anchor.fa -o out_layout_rt
+
+# 3. PE 建库分样 + R1 UMI 提取 + poly 尾修剪 + 双端共识合并
+segpe layout --inputs inputs.tsv --samples samples.tsv \
+  --errors 0 --r1-umi-length 8 --poly-trim 10 --merge-pe -o out_layout_umi_pe</code></pre>
+      </section>
+
+      <section id="v025-zh-arch">
+        <h2>3. 异构硬件架构与 NPU INT8 Cube 算子设计</h2>
+        <p>面对超大规模条码面板（<code>M = 256..16,384</code>，<code>W = 16 bp</code>，批大小 <code>N = 65,536</code>），SegPE 将汉明距离精确最近邻匹配等价转化为 <code>±1</code> 符号编码的 INT8 矩阵乘法（<code>S = Q · Bᵀ</code>，等价于 <code>d = (W - S) / 2</code>）：</p>
+        <ul>
+          <li><strong>CPU 侧零开销流水线</strong>：无锁 4 线程自旋池（<code>SpinPool-4T</code>）配合 ARM64 NEON <code>vst1q_s8</code> / x86 SIMD 展开，将 2-bit 紧凑条码块在微秒级解包为 <code>±1</code> INT8 特征矩阵。</li>
+          <li><strong>INT8 Cube 矩阵乘 + 可复用执行器</strong>：在 Ascend NPU 上通过 <code>aclnnTransQuantParam</code> 生成 <code>ACL_UINT64</code> 量化缩放参数，驱动 <code>aclnnQuantMatmulV4</code> 命中 24 核 INT8 Cube 阵列，并通过 <code>aclSetAclOpExecutorRepeatable</code> 缓存执行器，消除每轮 host-side算子编译与下发开销。</li>
+          <li><strong>单遍 Max + O(1) 邻域平局精确复核</strong>：在设备端用 <code>aclnnMaxDim</code> 直接取 Top-1 最大内积与索引，再由轻量级 O(1) 邻域扫描验证是否存在平局（<code>d=2</code> 容错场景），在保证 100% 数学精确（<code>Exact = YES</code>）的同时，将 <code>M=16,384</code> 延迟从初始 FP16 + TopK 方案的 <code>39.57 ms</code> 压降至 <code>4.20 ms</code>（<strong>9.42× 加速</strong>）。</li>
+          <li><strong>Rust 动态 FFI 调度</strong>：<code>src/ascend.rs</code> 通过跨平台 <code>dlopen/dlsym</code>（<code>core::ffi::c_char</code>）零依赖探测 <code>libsegpe_ascend_acl.so</code>，未安装 NPU 运行时环境亦可正常编译与运行，并支持平滑回退至 Python/ONNX 后端或 CPU SIMD。</li>
+        </ul>
+      </section>
+
+      <section id="v025-zh-bench">
+        <h2>4. SegPE 0.2.5 跨平台纯速度实测基准</h2>
+        <p>以下图表与表格均由各平台真实硬件实测数据生成（统一精确模式 <code>Exact = YES</code>）：</p>
+
+        <h3>4.1 端到端 CPU 吞吐与真实 250K PE 多核扩展</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:14px 0 18px;">
+          <figure id="fig-v025-e2e-zh" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 290" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="20" font-size="12" font-weight="700" fill="#1a1d21">端到端单线程吞吐对比（K/s，越高越快）</text>
+<rect x="58" y="27" width="10" height="8" rx="1.5" fill="#0F766E"/>
+<text x="72" y="35" font-size="9.5" fill="#334155">Apple M5</text>
+<rect x="168" y="27" width="10" height="8" rx="1.5" fill="#1F7A4C"/>
+<text x="182" y="35" font-size="9.5" fill="#334155">DGX Spark</text>
+<rect x="278" y="27" width="10" height="8" rx="1.5" fill="#2563EB"/>
+<text x="292" y="35" font-size="9.5" fill="#334155">i9 + RTX 4090</text>
+<line x1="58" y1="244.0" x2="542" y2="244.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="247.5" text-anchor="end" font-size="9.5" fill="#64748b">0</text>
+<line x1="58" y1="193.5" x2="542" y2="193.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="197.0" text-anchor="end" font-size="9.5" fill="#64748b">1500</text>
+<line x1="58" y1="143.0" x2="542" y2="143.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="146.5" text-anchor="end" font-size="9.5" fill="#64748b">3000</text>
+<line x1="58" y1="92.5" x2="542" y2="92.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="96.0" text-anchor="end" font-size="9.5" fill="#64748b">4500</text>
+<line x1="58" y1="42.0" x2="542" y2="42.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="45.5" text-anchor="end" font-size="9.5" fill="#64748b">6000</text>
+<rect x="93.7" y="142.3" width="26" height="101.7" rx="2" fill="#0F766E"/>
+<text x="106.7" y="138.3" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">3021</text>
+<rect x="125.7" y="145.8" width="26" height="98.2" rx="2" fill="#1F7A4C"/>
+<text x="138.7" y="141.8" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">2915</text>
+<rect x="157.7" y="207.8" width="26" height="36.2" rx="2" fill="#2563EB"/>
+<text x="170.7" y="203.8" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1076</text>
+<text x="138.7" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">BMC PE 1T</text>
+<text x="138.7" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K pairs/s)</text>
+<rect x="255.0" y="171.6" width="26" height="72.4" rx="2" fill="#0F766E"/>
+<text x="268.0" y="167.6" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">2151</text>
+<rect x="287.0" y="180.1" width="26" height="63.9" rx="2" fill="#1F7A4C"/>
+<text x="300.0" y="176.1" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1898</text>
+<rect x="319.0" y="207.0" width="26" height="37.0" rx="2" fill="#2563EB"/>
+<text x="332.0" y="203.0" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1099</text>
+<text x="300.0" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">BMC SE 1T</text>
+<text x="300.0" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K reads/s)</text>
+<rect x="416.3" y="64.0" width="26" height="180.0" rx="2" fill="#0F766E"/>
+<text x="429.3" y="60.0" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">5348</text>
+<rect x="448.3" y="182.9" width="26" height="61.1" rx="2" fill="#1F7A4C"/>
+<text x="461.3" y="178.9" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1815</text>
+<rect x="480.3" y="215.2" width="26" height="28.8" rx="2" fill="#2563EB"/>
+<text x="493.3" y="211.2" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">855</text>
+<text x="461.3" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">128-plex 1T</text>
+<text x="461.3" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K reads/s)</text>
+<line x1="58" y1="244" x2="542" y2="244" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 1A. 端到端单线程吞吐（K/s）：128-plex 1T 吞吐最高达 5,348 K/s（Apple M5），DGX Spark 达 2,915 K/s（BMC PE 1T）。</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-e2e-zh','segpe_025_e2e_1t.svg')">SVG</button>
+            </figcaption>
+          </figure>
+          <figure id="fig-v025-scale-zh" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 290" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="56" y="20" font-size="12" font-weight="700" fill="#1a1d21">真实 PE 250K 多核扩展耗时（秒，越低越快）</text>
+<line x1="56" y1="31" x2="70" y2="31" stroke="#0F766E" stroke-width="2.5"/>
+<circle cx="63" cy="31" r="3" fill="#0F766E"/>
+<text x="74" y="35" font-size="9.5" fill="#334155">Apple M5</text>
+<line x1="171" y1="31" x2="185" y2="31" stroke="#1F7A4C" stroke-width="2.5"/>
+<circle cx="178" cy="31" r="3" fill="#1F7A4C"/>
+<text x="189" y="35" font-size="9.5" fill="#334155">DGX Spark</text>
+<line x1="286" y1="31" x2="300" y2="31" stroke="#2563EB" stroke-width="2.5"/>
+<circle cx="293" cy="31" r="3" fill="#2563EB"/>
+<text x="304" y="35" font-size="9.5" fill="#334155">i9 + RTX 4090</text>
+<line x1="56" y1="248.0" x2="538" y2="248.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="251.5" text-anchor="end" font-size="9.5" fill="#64748b">0.0s</text>
+<line x1="56" y1="187.4" x2="538" y2="187.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="190.9" text-anchor="end" font-size="9.5" fill="#64748b">1.0s</text>
+<line x1="56" y1="126.8" x2="538" y2="126.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="130.3" text-anchor="end" font-size="9.5" fill="#64748b">2.0s</text>
+<line x1="56" y1="66.2" x2="538" y2="66.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="69.7" text-anchor="end" font-size="9.5" fill="#64748b">3.0s</text>
+<text x="123.5" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">单线程 (1T)</text>
+<text x="297.0" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">8 线程 (8T)</text>
+<text x="470.5" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">满核 (10T/20T/32T)</text>
+<path d="M123.5,114.7 L297.0,219.3 L470.5,221.9" fill="none" stroke="#0F766E" stroke-width="2.4"/>
+<circle cx="123.5" cy="114.7" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="123.5" y="105.7" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">2.20s</text>
+<circle cx="297.0" cy="219.3" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="297.0" y="210.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">0.47s</text>
+<circle cx="470.5" cy="221.9" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="470.5" y="201.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">0.43s (10T)</text>
+<path d="M123.5,87.0 L297.0,221.4 L470.5,230.1" fill="none" stroke="#1F7A4C" stroke-width="2.4"/>
+<circle cx="123.5" cy="87.0" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="123.5" y="78.0" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">2.66s</text>
+<circle cx="297.0" cy="221.4" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="297.0" y="235.4" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">0.44s</text>
+<circle cx="470.5" cy="230.1" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="470.5" y="244.1" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">0.29s (20T)</text>
+<path d="M123.5,62.4 L297.0,196.3 L470.5,221.7" fill="none" stroke="#2563EB" stroke-width="2.4"/>
+<circle cx="123.5" cy="62.4" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="123.5" y="53.4" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">3.06s</text>
+<circle cx="297.0" cy="196.3" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="297.0" y="187.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">0.85s</text>
+<circle cx="470.5" cy="221.7" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="470.5" y="212.7" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">0.43s (32T)</text>
+<line x1="56" y1="248" x2="538" y2="248" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 1B. 真实 250K PE 多核扩展（秒）：DGX Spark 20T 达 0.295 s，Apple M5 10T（0.431 s）与 i9 32T（0.434 s）持平。</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-scale-zh','segpe_025_real_pe_scaling.svg')">SVG</button>
+            </figcaption>
+          </figure>
+        </div>
+        <table id="tbl-v025-cpu-zh">
+          <thead>
+            <tr>
+              <th>平台</th>
+              <th>BMC PE 1T (100K pairs)</th>
+              <th>BMC SE 1T (100K reads)</th>
+              <th>128-plex 1T (100K reads)</th>
+              <th>Real PE 250K (1T)</th>
+              <th>Real PE 250K (8T)</th>
+              <th>Real PE 250K (Full)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Apple M5 (10c)</strong></td><td><strong>0.0331 s (3,021 K/s)</strong></td><td><strong>0.0465 s (2,151 K/s)</strong></td><td><strong>0.0187 s (5,348 K/s)</strong></td><td><strong>2.200 s</strong></td><td>0.474 s</td><td>0.431 s (10T)</td></tr>
+            <tr><td><strong>NVIDIA DGX Spark (Cortex-X925 20c)</strong></td><td>0.0343 s (2,915 K/s)</td><td>0.0527 s (1,898 K/s)</td><td>0.0551 s (1,815 K/s)</td><td>2.657 s</td><td><strong>0.440 s</strong></td><td><strong>0.295 s (20T)</strong></td></tr>
+            <tr><td><strong>Intel i9-13900KF (32T)</strong></td><td>0.0929 s (1,076 K/s)</td><td>0.0910 s (1,099 K/s)</td><td>0.1169 s (855 K/s)</td><td>3.064 s</td><td>0.853 s</td><td>0.434 s (32T)</td></tr>
+          </tbody>
+        </table>
+
+        <h3>4.2 大面板精确匹配加速器对比与昇腾 910B2 四阶段演进（<code>N = 65,536, W = 16 bp, r = 1</code>）</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:14px 0 18px;">
+          <figure id="fig-v025-kernel-zh" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 310" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="19" font-size="11.5" font-weight="700" fill="#1a1d21">大面板精确匹配延迟对比（N=65,536，对数纵轴，越低越快）</text>
+<line x1="58" y1="31" x2="72" y2="31" stroke="#C83232" stroke-width="2.2"/>
+<text x="76" y="34.5" font-size="8.8" fill="#334155">Ascend 910B2 NPU</text>
+<line x1="223" y1="31" x2="237" y2="31" stroke="#2563EB" stroke-width="2.2"/>
+<text x="241" y="34.5" font-size="8.8" fill="#334155">RTX 4090 GPU</text>
+<line x1="388" y1="31" x2="402" y2="31" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="406" y="34.5" font-size="8.8" fill="#334155">DGX Spark GB10</text>
+<line x1="58" y1="44" x2="72" y2="44" stroke="#64748B" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="76" y="47.5" font-size="8.8" fill="#334155">i9-13900KF CPU</text>
+<line x1="223" y1="44" x2="237" y2="44" stroke="#94A3B8" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="241" y="47.5" font-size="8.8" fill="#334155">Grace ARM64 CPU</text>
+<line x1="388" y1="44" x2="402" y2="44" stroke="#CBD5E1" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="406" y="47.5" font-size="8.8" fill="#334155">Kunpeng-920 CPU</text>
+<line x1="58" y1="246.5" x2="540" y2="246.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="250.0" text-anchor="end" font-size="9.5" fill="#64748b">1 ms</text>
+<line x1="58" y1="187.6" x2="540" y2="187.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="191.1" text-anchor="end" font-size="9.5" fill="#64748b">10 ms</text>
+<line x1="58" y1="128.7" x2="540" y2="128.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="132.2" text-anchor="end" font-size="9.5" fill="#64748b">100 ms</text>
+<line x1="58" y1="69.7" x2="540" y2="69.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="73.2" text-anchor="end" font-size="9.5" fill="#64748b">1000 ms</text>
+<text x="91.7" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=256</text>
+<text x="195.4" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=1024</text>
+<text x="299.0" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=2048</text>
+<text x="402.6" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=4096</text>
+<text x="506.3" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=16384</text>
+<path d="M91.7,255.3 L195.4,251.3 L299.0,247.6 L402.6,240.6 L506.3,209.8" fill="none" stroke="#C83232" stroke-width="2.8"/>
+<circle cx="91.7" cy="255.3" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="91.7" y="268.3" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.71</text>
+<circle cx="195.4" cy="251.3" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="195.4" y="264.3" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.83</text>
+<circle cx="299.0" cy="247.6" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="299.0" y="260.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.96</text>
+<circle cx="402.6" cy="240.6" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="402.6" y="253.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">1.26</text>
+<circle cx="506.3" cy="209.8" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="506.3" y="222.8" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">4.20</text>
+<path d="M91.7,256.1 L195.4,243.1 L299.0,230.6 L402.6,220.0 L506.3,199.3" fill="none" stroke="#2563EB" stroke-width="2.8"/>
+<circle cx="91.7" cy="256.1" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<circle cx="195.4" cy="243.1" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="195.4" y="236.1" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">1.15</text>
+<circle cx="299.0" cy="230.6" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<circle cx="402.6" cy="220.0" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="402.6" y="213.0" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">2.82</text>
+<circle cx="506.3" cy="199.3" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="506.3" y="192.3" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">6.33</text>
+<path d="M91.7,225.5 L195.4,214.0 L299.0,206.9 L402.6,193.7 L506.3,165.5" fill="none" stroke="#1F7A4C" stroke-width="1.9"/>
+<circle cx="91.7" cy="225.5" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="195.4" cy="214.0" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="299.0" cy="206.9" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="402.6" cy="193.7" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="506.3" cy="165.5" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<text x="500.3" y="158.5" text-anchor="middle" font-size="8.2" font-weight="600" fill="#1F7A4C">23.7</text>
+<path d="M91.7,204.7 L195.4,167.4 L299.0,151.5 L402.6,110.2 L506.3,76.8" fill="none" stroke="#64748B" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="204.7" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="195.4" cy="167.4" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="299.0" cy="151.5" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="402.6" cy="110.2" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="506.3" cy="76.8" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<path d="M91.7,179.7 L195.4,149.3 L299.0,135.2 L402.6,118.6 L506.3,85.8" fill="none" stroke="#94A3B8" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="179.7" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="195.4" cy="149.3" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="299.0" cy="135.2" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="402.6" cy="118.6" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="506.3" cy="85.8" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<path d="M91.7,151.4 L195.4,126.3 L299.0,111.8 L402.6,94.4 L506.3,60.2" fill="none" stroke="#CBD5E1" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="151.4" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="195.4" cy="126.3" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="299.0" cy="111.8" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="402.6" cy="94.4" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="506.3" cy="60.2" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<line x1="58" y1="270" x2="540" y2="270" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 2A. 大面板精确匹配延迟（对数纵轴）：在 M=1,024..16,384 面板规模下，Ascend 910B2 测得延迟为 0.83–4.20 ms（RTX 4090 为 1.15–6.33 ms）。</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-kernel-zh','segpe_025_kernel_scaling.svg')">SVG</button>
+            </figcaption>
+          </figure>
+          <figure id="fig-v025-evo-zh" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 310" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="22" font-size="11.8" font-weight="700" fill="#1a1d21">华为昇腾 910B2 四阶段演进（M=16,384, N=65,536, Exact=YES）</text>
+<line x1="58" y1="256.0" x2="538" y2="256.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="259.5" text-anchor="end" font-size="9.5" fill="#64748b">0 ms</text>
+<line x1="58" y1="207.4" x2="538" y2="207.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="210.9" text-anchor="end" font-size="9.5" fill="#64748b">10 ms</text>
+<line x1="58" y1="158.7" x2="538" y2="158.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="162.2" text-anchor="end" font-size="9.5" fill="#64748b">20 ms</text>
+<line x1="58" y1="110.1" x2="538" y2="110.1" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="113.6" text-anchor="end" font-size="9.5" fill="#64748b">30 ms</text>
+<line x1="58" y1="61.5" x2="538" y2="61.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="65.0" text-anchor="end" font-size="9.5" fill="#64748b">40 ms</text>
+<line x1="58" y1="225.2" x2="538" y2="225.2" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="5,3"/>
+<text x="534" y="220.2" text-anchor="end" font-size="9" font-weight="700" fill="#2563EB">RTX 4090 Baseline: 6.33 ms</text>
+<rect x="91.0" y="63.5" width="54" height="192.5" rx="3" fill="#94A3B8"/>
+<text x="118.0" y="57.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">39.57 ms</text>
+<text x="118.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v1</text>
+<text x="118.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">aclnnMm + Topk</text>
+<rect x="211.0" y="232.6" width="54" height="23.4" rx="3" fill="#D97706"/>
+<text x="238.0" y="226.6" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.82 ms</text>
+<text x="238.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v2</text>
+<text x="238.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">aclnnMm + MaxDim</text>
+<rect x="331.0" y="235.0" width="54" height="21.0" rx="3" fill="#2563EB"/>
+<text x="358.0" y="229.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.31 ms</text>
+<text x="358.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v3.8</text>
+<text x="358.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">INT8 Cube + Repeatable</text>
+<rect x="451.0" y="235.6" width="54" height="20.4" rx="3" fill="#C83232"/>
+<text x="478.0" y="229.6" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.20 ms</text>
+<text x="478.0" y="216.6" text-anchor="middle" font-size="8.6" font-weight="700" fill="#C83232">9.42× vs v1 · 1.51× vs 4090</text>
+<text x="478.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v3.9</text>
+<text x="478.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">NEON SpinPool + INT8</text>
+<line x1="58" y1="256" x2="538" y2="256" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 2B. Ascend 910B2 四阶段演进（M=16,384）：从 v1 FP16+TopK（39.57 ms）降至 Final INT8 Cube（4.20 ms，9.42× 加速）。</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-evo-zh','segpe_025_ascend_evolution.svg')">SVG</button>
+            </figcaption>
+          </figure>
+        </div>
+        <table id="tbl-v025-accel-zh">
+          <thead>
+            <tr>
+              <th>面板规模 M</th>
+              <th>Ascend 910B2 NPU (ms)</th>
+              <th>NVIDIA RTX 4090 (ms)</th>
+              <th>DGX Spark GB10 (ms)</th>
+              <th>i9-13900KF CPU (ms)</th>
+              <th>910B2 vs RTX 4090</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>256</td><td>0.71 ms (Min 0.63)</td><td><strong>0.69 ms</strong></td><td>2.28 ms</td><td>5.12 ms</td><td>~1.00×</td></tr>
+            <tr><td>1,024</td><td><strong>0.83 ms</strong></td><td>1.15 ms</td><td>3.57 ms</td><td>22.03 ms</td><td><strong>1.37× 更快</strong></td></tr>
+            <tr><td>2,048</td><td><strong>0.96 ms</strong></td><td>1.87 ms</td><td>4.71 ms</td><td>41.05 ms</td><td><strong>1.95× 更快</strong></td></tr>
+            <tr><td>4,096</td><td><strong>1.26 ms</strong></td><td>2.82 ms</td><td>7.90 ms</td><td>205.98 ms</td><td><strong>2.24× 更快</strong></td></tr>
+            <tr><td>16,384</td><td><strong>4.20 ms (Min 4.13)</strong></td><td>6.33 ms</td><td>23.73 ms</td><td>758.68 ms</td><td><strong>1.51× 更快</strong></td></tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+
+    <div id="v025-en" data-language="en" lang="en" hidden>
+      <header>
+        <div>SegPE 0.2.5</div>
+        <h1>User &amp; Developer Guide</h1>
+        <p>Heterogeneous hardware acceleration (CPU SIMD / CUDA / Metal / NPU), exact adapter &amp; homopolymer trimming, unified <code>layout</code> pipeline, and cross-platform benchmarks</p>
+      </header>
+      <nav aria-label="Contents">
+        <a href="#v025-en-overview">Highlights</a>
+        <a href="#v025-en-cli">CLI &amp; Build</a>
+        <a href="#v025-en-arch">Heterogeneous &amp; NPU Kernel</a>
+        <a href="#v025-en-bench">Cross-Platform Benchmarks</a>
+      </nav>
+
+      <section id="v025-en-overview">
+        <h2>1. What's New in SegPE 0.2.5</h2>
+        <ul>
+          <li><strong>Three-Stage Exact 3' Adapter &amp; Homopolymer Trimming</strong>: Combines PE overlap inference (<code>paired_readthrough_boundaries</code>), full-read internal exact/1-error adapter scanning (pigeonhole seeds + bounded edit distance, including chimeric and pos-0 adapter dimers), and post-poly-trim partial-adapter re-probing. Homopolymer trimming generalizes to all <code>A/C/G/T</code> bases with <code>--poly-end (3prime|5prime|both)</code>, <code>--poly-bridge (off|conservative|aggressive)</code>, and consistent 0-bp truncation under <code>--min-length 0</code>.</li>
+          <li><strong>Unified <code>segpe layout</code> Enhancements</strong>:
+            <ul>
+              <li><code>--isolated-phred-rescue</code> generalized to uniform literal <code>4..=10 nt</code> R1 barcode prefixes; <code>--auto-readthrough-adapter</code> accepts both raw sequences and <code>file:&lt;path&gt;</code> FASTA inputs.</li>
+              <li>Native <code>--merge-pe</code> (<code>--merge-error-percent</code>, <code>--merge-conservative</code>, emitting <code>&lt;label&gt;_merged.fastq</code> alongside unmerged <code>&lt;label&gt;_R1/R2.fastq</code>) and <code>--poly-trim</code> (<code>--poly-end</code>, <code>--poly-bridge</code>), executing in a single pass: demux &amp; UMI extraction → quality &amp; homopolymer trimming → PE consensus merging.</li>
+            </ul>
+          </li>
+          <li><strong>Multi-Backend Heterogeneous Acceleration (<code>--device auto|cpu|gpu|npu</code>)</strong>: Supports x86_64 AVX2 / ARM64 NEON SIMD, NVIDIA CUDA (discrete &amp; unified-memory GPUs), Apple Metal, Ascend ACL native C++ INT8 Cube kernel, and ONNX Runtime / QNN backends under a strict exact-equivalence contract (<code>Exact = YES</code> with <code>d=2</code> tie verification).</li>
+        </ul>
+      </section>
+
+      <section id="v025-en-cli">
+        <h2>2. Build &amp; CLI Quickstart</h2>
+        <pre><code># Standard Release build (CPU SIMD + dynamic accelerator loader)
+cargo build --release --locked
+
+# Enable CUDA GPU acceleration
+cargo build --release --features gpu
+
+# Build native Ascend ACL C++ NPU shared library (libsegpe_ascend_acl.so)
+bash native/build_ascend_acl.sh
+
+# Run unit tests and end-to-end regression suite
+cargo test --locked
+python3 scripts/check_pe.py ./target/release/segpe /tmp/segpe_check</code></pre>
+        <pre><code># Classic PE adapter + polyX trimming
+segpe --five-art-fa empty.fa --three-art-fa adapters.fa --five-idx-fa empty.fa \
+  --pe1-fastq R1.fastq.gz --pe2-fastq R2.fastq.gz \
+  --seed-len 6 --error-tolerance 1 --poly-trim 10 --poly-end 3prime \
+  --device auto -n 8 -o out_trim
+
+# 4..=10 nt inline barcodes + Phred rescue + readthrough anchor FASTA
+segpe layout --inputs inputs_SE.tsv --samples samples.tsv \
+  --errors 0 --isolated-phred-rescue strict \
+  --auto-readthrough-adapter file:anchor.fa -o out_layout_rt
+
+# PE layout demux + R1 UMI + poly-trim + PE consensus merge
+segpe layout --inputs inputs.tsv --samples samples.tsv \
+  --errors 0 --r1-umi-length 8 --poly-trim 10 --merge-pe -o out_layout_umi_pe</code></pre>
+      </section>
+
+      <section id="v025-en-arch">
+        <h2>3. Heterogeneous Architecture &amp; NPU INT8 Cube Kernel</h2>
+        <p>For large barcode panels (<code>M = 256..16,384</code>, <code>W = 16 bp</code>, batch <code>N = 65,536</code>), exact Hamming nearest-neighbor matching is mapped to <code>±1</code> signed INT8 GEMM (<code>S = Q · Bᵀ</code>, where <code>d = (W - S) / 2</code>):</p>
+        <ul>
+          <li><strong>Zero-Overhead Host Unpack</strong>: Lock-free 4-thread spin pool (<code>SpinPool-4T</code>) with ARM64 NEON <code>vst1q_s8</code> / x86 SIMD unpacking 2-bit packed queries into <code>±1</code> INT8 tensors in microseconds.</li>
+          <li><strong>INT8 Cube + Repeatable Executors</strong>: Uses <code>aclnnTransQuantParam</code> (<code>ACL_UINT64</code> scale) with <code>aclnnQuantMatmulV4</code> on 24 INT8 Cube cores, cached via <code>aclSetAclOpExecutorRepeatable</code> to eliminate per-call host dispatch overhead.</li>
+          <li><strong>Single-Pass Max + O(1) Tie Check</strong>: Uses device-side <code>aclnnMaxDim</code> for Top-1 index/score followed by O(1) neighbor tie verification (<code>Exact = YES</code>), reducing <code>M=16,384</code> latency from <code>39.57 ms</code> (v1 FP16+TopK) to <code>4.20 ms</code> (<strong>9.42× speedup</strong>).</li>
+        </ul>
+      </section>
+
+      <section id="v025-en-bench">
+        <h2>4. Cross-Platform Pure-Speed Benchmarks</h2>
+        <p>All figures and tables below are generated from real-hardware measurements under the exact equivalence contract (<code>Exact = YES</code>):</p>
+
+        <h3>4.1 End-to-End CPU Throughput & Real 250K PE Multi-Core Scaling</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:14px 0 18px;">
+          <figure id="fig-v025-e2e-en" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 290" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="20" font-size="12" font-weight="700" fill="#1a1d21">End-to-End Single-Thread Throughput (K/s, Higher is Better)</text>
+<rect x="58" y="27" width="10" height="8" rx="1.5" fill="#0F766E"/>
+<text x="72" y="35" font-size="9.5" fill="#334155">Apple M5</text>
+<rect x="168" y="27" width="10" height="8" rx="1.5" fill="#1F7A4C"/>
+<text x="182" y="35" font-size="9.5" fill="#334155">DGX Spark</text>
+<rect x="278" y="27" width="10" height="8" rx="1.5" fill="#2563EB"/>
+<text x="292" y="35" font-size="9.5" fill="#334155">i9 + RTX 4090</text>
+<line x1="58" y1="244.0" x2="542" y2="244.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="247.5" text-anchor="end" font-size="9.5" fill="#64748b">0</text>
+<line x1="58" y1="193.5" x2="542" y2="193.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="197.0" text-anchor="end" font-size="9.5" fill="#64748b">1500</text>
+<line x1="58" y1="143.0" x2="542" y2="143.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="146.5" text-anchor="end" font-size="9.5" fill="#64748b">3000</text>
+<line x1="58" y1="92.5" x2="542" y2="92.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="96.0" text-anchor="end" font-size="9.5" fill="#64748b">4500</text>
+<line x1="58" y1="42.0" x2="542" y2="42.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="45.5" text-anchor="end" font-size="9.5" fill="#64748b">6000</text>
+<rect x="93.7" y="142.3" width="26" height="101.7" rx="2" fill="#0F766E"/>
+<text x="106.7" y="138.3" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">3021</text>
+<rect x="125.7" y="145.8" width="26" height="98.2" rx="2" fill="#1F7A4C"/>
+<text x="138.7" y="141.8" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">2915</text>
+<rect x="157.7" y="207.8" width="26" height="36.2" rx="2" fill="#2563EB"/>
+<text x="170.7" y="203.8" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1076</text>
+<text x="138.7" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">BMC PE 1T</text>
+<text x="138.7" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K pairs/s)</text>
+<rect x="255.0" y="171.6" width="26" height="72.4" rx="2" fill="#0F766E"/>
+<text x="268.0" y="167.6" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">2151</text>
+<rect x="287.0" y="180.1" width="26" height="63.9" rx="2" fill="#1F7A4C"/>
+<text x="300.0" y="176.1" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1898</text>
+<rect x="319.0" y="207.0" width="26" height="37.0" rx="2" fill="#2563EB"/>
+<text x="332.0" y="203.0" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1099</text>
+<text x="300.0" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">BMC SE 1T</text>
+<text x="300.0" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K reads/s)</text>
+<rect x="416.3" y="64.0" width="26" height="180.0" rx="2" fill="#0F766E"/>
+<text x="429.3" y="60.0" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">5348</text>
+<rect x="448.3" y="182.9" width="26" height="61.1" rx="2" fill="#1F7A4C"/>
+<text x="461.3" y="178.9" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">1815</text>
+<rect x="480.3" y="215.2" width="26" height="28.8" rx="2" fill="#2563EB"/>
+<text x="493.3" y="211.2" text-anchor="middle" font-size="8.5" font-weight="600" fill="#1e293b">855</text>
+<text x="461.3" y="266" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">128-plex 1T</text>
+<text x="461.3" y="279" text-anchor="middle" font-size="9" fill="#64748b">(K reads/s)</text>
+<line x1="58" y1="244" x2="542" y2="244" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 1A. End-to-end 1T throughput (K/s): Single-thread throughput across Apple M5, DGX Spark, and i9-13900KF.</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-e2e-en','segpe_025_e2e_1t.svg')">SVG</button>
+            </figcaption>
+          </figure>
+          <figure id="fig-v025-scale-en" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 290" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="56" y="20" font-size="12" font-weight="700" fill="#1a1d21">Real PE 250K Multi-Core Scaling (Seconds, Lower is Better)</text>
+<line x1="56" y1="31" x2="70" y2="31" stroke="#0F766E" stroke-width="2.5"/>
+<circle cx="63" cy="31" r="3" fill="#0F766E"/>
+<text x="74" y="35" font-size="9.5" fill="#334155">Apple M5</text>
+<line x1="171" y1="31" x2="185" y2="31" stroke="#1F7A4C" stroke-width="2.5"/>
+<circle cx="178" cy="31" r="3" fill="#1F7A4C"/>
+<text x="189" y="35" font-size="9.5" fill="#334155">DGX Spark</text>
+<line x1="286" y1="31" x2="300" y2="31" stroke="#2563EB" stroke-width="2.5"/>
+<circle cx="293" cy="31" r="3" fill="#2563EB"/>
+<text x="304" y="35" font-size="9.5" fill="#334155">i9 + RTX 4090</text>
+<line x1="56" y1="248.0" x2="538" y2="248.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="251.5" text-anchor="end" font-size="9.5" fill="#64748b">0.0s</text>
+<line x1="56" y1="187.4" x2="538" y2="187.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="190.9" text-anchor="end" font-size="9.5" fill="#64748b">1.0s</text>
+<line x1="56" y1="126.8" x2="538" y2="126.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="130.3" text-anchor="end" font-size="9.5" fill="#64748b">2.0s</text>
+<line x1="56" y1="66.2" x2="538" y2="66.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="69.7" text-anchor="end" font-size="9.5" fill="#64748b">3.0s</text>
+<text x="123.5" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">1 Thread</text>
+<text x="297.0" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">8 Threads</text>
+<text x="470.5" y="276" text-anchor="middle" font-size="10" font-weight="600" fill="#1a1d21">Full Cores (10T/20T/32T)</text>
+<path d="M123.5,114.7 L297.0,219.3 L470.5,221.9" fill="none" stroke="#0F766E" stroke-width="2.4"/>
+<circle cx="123.5" cy="114.7" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="123.5" y="105.7" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">2.20s</text>
+<circle cx="297.0" cy="219.3" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="297.0" y="210.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">0.47s</text>
+<circle cx="470.5" cy="221.9" r="4" fill="#fff" stroke="#0F766E" stroke-width="2.2"/>
+<text x="470.5" y="201.9" text-anchor="middle" font-size="8.8" font-weight="600" fill="#0F766E">0.43s (10T)</text>
+<path d="M123.5,87.0 L297.0,221.4 L470.5,230.1" fill="none" stroke="#1F7A4C" stroke-width="2.4"/>
+<circle cx="123.5" cy="87.0" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="123.5" y="78.0" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">2.66s</text>
+<circle cx="297.0" cy="221.4" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="297.0" y="235.4" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">0.44s</text>
+<circle cx="470.5" cy="230.1" r="4" fill="#fff" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="470.5" y="244.1" text-anchor="middle" font-size="8.8" font-weight="600" fill="#1F7A4C">0.29s (20T)</text>
+<path d="M123.5,62.4 L297.0,196.3 L470.5,221.7" fill="none" stroke="#2563EB" stroke-width="2.4"/>
+<circle cx="123.5" cy="62.4" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="123.5" y="53.4" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">3.06s</text>
+<circle cx="297.0" cy="196.3" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="297.0" y="187.3" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">0.85s</text>
+<circle cx="470.5" cy="221.7" r="4" fill="#fff" stroke="#2563EB" stroke-width="2.2"/>
+<text x="470.5" y="212.7" text-anchor="middle" font-size="8.8" font-weight="600" fill="#2563EB">0.43s (32T)</text>
+<line x1="56" y1="248" x2="538" y2="248" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 1B. Real 250K PE multi-core scaling (s): DGX Spark reaches 0.295 s (20T); Apple M5 10T (0.431 s) matches i9 32T (0.434 s).</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-scale-en','segpe_025_real_pe_scaling.svg')">SVG</button>
+            </figcaption>
+          </figure>
+        </div>
+        <table id="tbl-v025-cpu-en">
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>BMC PE 1T (100K pairs)</th>
+              <th>BMC SE 1T (100K reads)</th>
+              <th>128-plex 1T (100K reads)</th>
+              <th>Real PE 250K (1T)</th>
+              <th>Real PE 250K (8T)</th>
+              <th>Real PE 250K (Full)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Apple M5 (10c)</strong></td><td><strong>0.0331 s (3,021 K/s)</strong></td><td><strong>0.0465 s (2,151 K/s)</strong></td><td><strong>0.0187 s (5,348 K/s)</strong></td><td><strong>2.200 s</strong></td><td>0.474 s</td><td>0.431 s (10T)</td></tr>
+            <tr><td><strong>NVIDIA DGX Spark (Cortex-X925 20c)</strong></td><td>0.0343 s (2,915 K/s)</td><td>0.0527 s (1,898 K/s)</td><td>0.0551 s (1,815 K/s)</td><td>2.657 s</td><td><strong>0.440 s</strong></td><td><strong>0.295 s (20T)</strong></td></tr>
+            <tr><td><strong>Intel i9-13900KF (32T)</strong></td><td>0.0929 s (1,076 K/s)</td><td>0.0910 s (1,099 K/s)</td><td>0.1169 s (855 K/s)</td><td>3.064 s</td><td>0.853 s</td><td>0.434 s (32T)</td></tr>
+          </tbody>
+        </table>
+
+        <h3>4.2 Large-Panel Exact Accelerator Scaling & Ascend 910B2 Evolution (<code>N = 65,536, W = 16 bp, r = 1</code>)</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:14px 0 18px;">
+          <figure id="fig-v025-kernel-en" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 310" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="19" font-size="11.5" font-weight="700" fill="#1a1d21">Large-Panel Exact Matching Latency (N=65,536, Log Scale, Lower is Better)</text>
+<line x1="58" y1="31" x2="72" y2="31" stroke="#C83232" stroke-width="2.2"/>
+<text x="76" y="34.5" font-size="8.8" fill="#334155">Ascend 910B2 NPU</text>
+<line x1="223" y1="31" x2="237" y2="31" stroke="#2563EB" stroke-width="2.2"/>
+<text x="241" y="34.5" font-size="8.8" fill="#334155">RTX 4090 GPU</text>
+<line x1="388" y1="31" x2="402" y2="31" stroke="#1F7A4C" stroke-width="2.2"/>
+<text x="406" y="34.5" font-size="8.8" fill="#334155">DGX Spark GB10</text>
+<line x1="58" y1="44" x2="72" y2="44" stroke="#64748B" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="76" y="47.5" font-size="8.8" fill="#334155">i9-13900KF CPU</text>
+<line x1="223" y1="44" x2="237" y2="44" stroke="#94A3B8" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="241" y="47.5" font-size="8.8" fill="#334155">Grace ARM64 CPU</text>
+<line x1="388" y1="44" x2="402" y2="44" stroke="#CBD5E1" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="406" y="47.5" font-size="8.8" fill="#334155">Kunpeng-920 CPU</text>
+<line x1="58" y1="246.5" x2="540" y2="246.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="250.0" text-anchor="end" font-size="9.5" fill="#64748b">1 ms</text>
+<line x1="58" y1="187.6" x2="540" y2="187.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="191.1" text-anchor="end" font-size="9.5" fill="#64748b">10 ms</text>
+<line x1="58" y1="128.7" x2="540" y2="128.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="132.2" text-anchor="end" font-size="9.5" fill="#64748b">100 ms</text>
+<line x1="58" y1="69.7" x2="540" y2="69.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="73.2" text-anchor="end" font-size="9.5" fill="#64748b">1000 ms</text>
+<text x="91.7" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=256</text>
+<text x="195.4" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=1024</text>
+<text x="299.0" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=2048</text>
+<text x="402.6" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=4096</text>
+<text x="506.3" y="296" text-anchor="middle" font-size="9.8" font-weight="600" fill="#1a1d21">M=16384</text>
+<path d="M91.7,255.3 L195.4,251.3 L299.0,247.6 L402.6,240.6 L506.3,209.8" fill="none" stroke="#C83232" stroke-width="2.8"/>
+<circle cx="91.7" cy="255.3" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="91.7" y="268.3" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.71</text>
+<circle cx="195.4" cy="251.3" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="195.4" y="264.3" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.83</text>
+<circle cx="299.0" cy="247.6" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="299.0" y="260.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">0.96</text>
+<circle cx="402.6" cy="240.6" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="402.6" y="253.6" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">1.26</text>
+<circle cx="506.3" cy="209.8" r="3.4" fill="#fff" stroke="#C83232" stroke-width="2"/>
+<text x="506.3" y="222.8" text-anchor="middle" font-size="8.5" font-weight="700" fill="#C83232">4.20</text>
+<path d="M91.7,256.1 L195.4,243.1 L299.0,230.6 L402.6,220.0 L506.3,199.3" fill="none" stroke="#2563EB" stroke-width="2.8"/>
+<circle cx="91.7" cy="256.1" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<circle cx="195.4" cy="243.1" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="195.4" y="236.1" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">1.15</text>
+<circle cx="299.0" cy="230.6" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<circle cx="402.6" cy="220.0" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="402.6" y="213.0" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">2.82</text>
+<circle cx="506.3" cy="199.3" r="3.4" fill="#fff" stroke="#2563EB" stroke-width="2"/>
+<text x="506.3" y="192.3" text-anchor="middle" font-size="8.2" font-weight="600" fill="#2563EB">6.33</text>
+<path d="M91.7,225.5 L195.4,214.0 L299.0,206.9 L402.6,193.7 L506.3,165.5" fill="none" stroke="#1F7A4C" stroke-width="1.9"/>
+<circle cx="91.7" cy="225.5" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="195.4" cy="214.0" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="299.0" cy="206.9" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="402.6" cy="193.7" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<circle cx="506.3" cy="165.5" r="3.4" fill="#fff" stroke="#1F7A4C" stroke-width="2"/>
+<text x="500.3" y="158.5" text-anchor="middle" font-size="8.2" font-weight="600" fill="#1F7A4C">23.7</text>
+<path d="M91.7,204.7 L195.4,167.4 L299.0,151.5 L402.6,110.2 L506.3,76.8" fill="none" stroke="#64748B" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="204.7" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="195.4" cy="167.4" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="299.0" cy="151.5" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="402.6" cy="110.2" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<circle cx="506.3" cy="76.8" r="3.4" fill="#fff" stroke="#64748B" stroke-width="2"/>
+<path d="M91.7,179.7 L195.4,149.3 L299.0,135.2 L402.6,118.6 L506.3,85.8" fill="none" stroke="#94A3B8" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="179.7" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="195.4" cy="149.3" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="299.0" cy="135.2" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="402.6" cy="118.6" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<circle cx="506.3" cy="85.8" r="3.4" fill="#fff" stroke="#94A3B8" stroke-width="2"/>
+<path d="M91.7,151.4 L195.4,126.3 L299.0,111.8 L402.6,94.4 L506.3,60.2" fill="none" stroke="#CBD5E1" stroke-width="1.9" stroke-dasharray="4,3"/>
+<circle cx="91.7" cy="151.4" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="195.4" cy="126.3" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="299.0" cy="111.8" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="402.6" cy="94.4" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<circle cx="506.3" cy="60.2" r="3.4" fill="#fff" stroke="#CBD5E1" stroke-width="2"/>
+<line x1="58" y1="270" x2="540" y2="270" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 2A. Large-panel exact matching latency (log scale): Measured batch latency across M=256..16,384 for Ascend 910B2, RTX 4090, DGX Spark GB10, and CPU baselines.</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-kernel-en','segpe_025_kernel_scaling.svg')">SVG</button>
+            </figcaption>
+          </figure>
+          <figure id="fig-v025-evo-en" style="margin:0;">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 310" width="100%" style="max-width:560px;background:#fff;border:1px solid #d0d7de;border-radius:4px;font-family:Inter,Arial,sans-serif">
+<text x="58" y="22" font-size="11.8" font-weight="700" fill="#1a1d21">Ascend 910B2 Optimization Evolution (M=16,384, N=65,536, Exact=YES)</text>
+<line x1="58" y1="256.0" x2="538" y2="256.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="259.5" text-anchor="end" font-size="9.5" fill="#64748b">0 ms</text>
+<line x1="58" y1="207.4" x2="538" y2="207.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="210.9" text-anchor="end" font-size="9.5" fill="#64748b">10 ms</text>
+<line x1="58" y1="158.7" x2="538" y2="158.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="162.2" text-anchor="end" font-size="9.5" fill="#64748b">20 ms</text>
+<line x1="58" y1="110.1" x2="538" y2="110.1" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="113.6" text-anchor="end" font-size="9.5" fill="#64748b">30 ms</text>
+<line x1="58" y1="61.5" x2="538" y2="61.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="52" y="65.0" text-anchor="end" font-size="9.5" fill="#64748b">40 ms</text>
+<line x1="58" y1="225.2" x2="538" y2="225.2" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="5,3"/>
+<text x="534" y="220.2" text-anchor="end" font-size="9" font-weight="700" fill="#2563EB">RTX 4090 Baseline: 6.33 ms</text>
+<rect x="91.0" y="63.5" width="54" height="192.5" rx="3" fill="#94A3B8"/>
+<text x="118.0" y="57.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">39.57 ms</text>
+<text x="118.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v1</text>
+<text x="118.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">aclnnMm + Topk</text>
+<rect x="211.0" y="232.6" width="54" height="23.4" rx="3" fill="#D97706"/>
+<text x="238.0" y="226.6" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.82 ms</text>
+<text x="238.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v2</text>
+<text x="238.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">aclnnMm + MaxDim</text>
+<rect x="331.0" y="235.0" width="54" height="21.0" rx="3" fill="#2563EB"/>
+<text x="358.0" y="229.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.31 ms</text>
+<text x="358.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v3.8</text>
+<text x="358.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">INT8 Cube + Repeatable</text>
+<rect x="451.0" y="235.6" width="54" height="20.4" rx="3" fill="#C83232"/>
+<text x="478.0" y="229.6" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">4.20 ms</text>
+<text x="478.0" y="216.6" text-anchor="middle" font-size="8.6" font-weight="700" fill="#C83232">9.42× vs v1 · 1.51× vs 4090</text>
+<text x="478.0" y="279" text-anchor="middle" font-size="9.5" font-weight="700" fill="#1a1d21">v3.9</text>
+<text x="478.0" y="293" text-anchor="middle" font-size="8.2" fill="#64748b">NEON SpinPool + INT8</text>
+<line x1="58" y1="256" x2="538" y2="256" stroke="#1a1d21" stroke-width="1.2"/>
+</svg>
+            <figcaption style="font-size:12px;color:#525965;margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>Fig 2B. Ascend 910B2 4-stage evolution (M=16,384): 39.57 ms (v1 FP16+TopK) → 4.20 ms (Final INT8 Cube, 9.42× speedup).</span>
+              <button type="button" class="print-btn" style="font-size:11px;padding:2px 7px;white-space:nowrap;" onclick="downloadFigureSVG('fig-v025-evo-en','segpe_025_ascend_evolution.svg')">SVG</button>
+            </figcaption>
+          </figure>
+        </div>
+        <table id="tbl-v025-accel-en">
+          <thead>
+            <tr>
+              <th>Panel Size M</th>
+              <th>Ascend 910B2 NPU (ms)</th>
+              <th>NVIDIA RTX 4090 (ms)</th>
+              <th>DGX Spark GB10 (ms)</th>
+              <th>i9-13900KF CPU (ms)</th>
+              <th>910B2 vs RTX 4090</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>256</td><td>0.71 ms (Min 0.63)</td><td><strong>0.69 ms</strong></td><td>2.28 ms</td><td>5.12 ms</td><td>~1.00×</td></tr>
+            <tr><td>1,024</td><td><strong>0.83 ms</strong></td><td>1.15 ms</td><td>3.57 ms</td><td>22.03 ms</td><td><strong>1.37× faster</strong></td></tr>
+            <tr><td>2,048</td><td><strong>0.96 ms</strong></td><td>1.87 ms</td><td>4.71 ms</td><td>41.05 ms</td><td><strong>1.95× faster</strong></td></tr>
+            <tr><td>4,096</td><td><strong>1.26 ms</strong></td><td>2.82 ms</td><td>7.90 ms</td><td>205.98 ms</td><td><strong>2.24× faster</strong></td></tr>
+            <tr><td>16,384</td><td><strong>4.20 ms (Min 4.13)</strong></td><td>6.33 ms</td><td>23.73 ms</td><td>758.68 ms</td><td><strong>1.51× faster</strong></td></tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+  </div>
+
+  <div id="v024" data-version="024" hidden>
     <div id="v024-zh" data-language="zh" lang="zh-CN"><header><div>SegPE 0.2.4</div><h1>用户与开发者指南</h1><p>从 FASTQ 处理示例到算法和架构的源码对照</p></header>
 <nav aria-label="目录"><a href="#quickstart">快速入门</a><a href="#methods">建库与测序</a><a href="#cli">命令入口</a><a href="#versions">版本差异</a><a href="#implementation">代码结构</a><a href="#algorithms">源码对照</a><a href="#segpe-algorithms">SegPE 特色算法</a><a href="#architecture">架构对照</a><a href="#acceleration">高通量与芯片</a><a href="#benchmarks">竞品评测与图表</a><a href="#validation">回归验证</a></nav>
 <section id="quickstart"><h2>用户指南 · 快速入门</h2>
@@ -329,15 +1011,11 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 -o assigned</c
 <p>百万条合成单端 FASTQ、24 个样本、重复条码候选、允许插缺。开启 <code>--online-cache 4096</code> 后，三次正式计时的中位数从 <strong>5.089 s 降至 0.346 s</strong>，峰值进程内存中位数从 219.6 增至 233.7 MiB。FASTQ 输出逐文件哈希一致。该数值对应重复候选多的慢速匹配场景，实际收益取决于候选重复率和输入输出成本。</p>
 <p><code>--train</code> 的预读映射目前会在匹配前被清空。恢复这一功能时，应缓存完整判定所需的序列范围、读段长度与上下文，同时保存切点和歧义状态，避免把具有同一短前缀的读段误判成相同结果。</p></section>
 <section id="benchmarks">
-  <h2>竞品基准测试、参数选择与发表级图表</h2>
+  <h2>基准测试、参数选择与图表</h2>
   <p>以下数据全部来自本地 WSL2 Ubuntu 单核实测（<code>selection.json</code> / <code>native_benchmark.json</code> / <code>bayexer_comparison.json</code>），所有阈值仅在验证集上冻结。图表支持一键导出矢量 SVG 与 300-DPI PNG，三线表支持一键导出 CSV 与 LaTeX <code>booktabs</code>。</p>
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B0. 模式与术语速查（strict / acc / auto-RT / auto-satellite / directional-controls / PAMLD）。</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('zh-tbl-glossary', 'SegPE_v024_mode_glossary.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('zh-tbl-glossary', 'Table B0. 模式与术语速查（strict / acc / auto-RT / auto-satellite / directional-controls / PAMLD）。')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="zh-tbl-glossary">
@@ -4704,10 +5382,6 @@ L 249.691372 279.350104
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B1. 跨批次、跨平台与未见新面板无对照分样评测（SegPE 0.2.4 vs Pheniqs 2.1.0 PAMLD）。</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('zh-tbl-demux', 'SegPE_v024_demux_benchmark.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('zh-tbl-demux', 'Table B1. 跨批次、跨平台与未见新面板无对照分样评测（SegPE 0.2.4 vs Pheniqs 2.1.0 PAMLD）。')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="zh-tbl-demux">
@@ -4719,10 +5393,6 @@ L 249.691372 279.350104
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B2. 无外控读穿自训练评测（SegPE 0.2.4 auto-RT vs HaisiYi/Bayexer）。</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('zh-tbl-bayexer', 'SegPE_v024_vs_Bayexer.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('zh-tbl-bayexer', 'Table B2. 无外控读穿自训练评测（SegPE 0.2.4 auto-RT vs HaisiYi/Bayexer）。')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="zh-tbl-bayexer">
@@ -4759,15 +5429,11 @@ cat assigned/counts.tsv</code></pre><p>The headerless, tab-separated sample shee
 <pre><code>segpe --pe1-fastq reads.fastq.gz --five-art-fa empty.fa   --five-idx-fa empty.fa --three-art-fa adapters.fa   --qual-trim 0,20 --min-length 30 --discard-failed --threads 4 -o trimmed</code></pre>
 <p>Use an empty FASTA for unused required references. To keep inline barcodes in layout output, pass <code>--keep-inline-barcodes</code>. This requires a sample sheet and excludes <code>--trim-q</code>.</p></section><section id="en-methods"><h2>Library and sequencing support</h2><div class="scroll"><table class="booktabs"><thead><tr><th><p>Workflow</p></th><th><p>Supported input and scope</p></th></tr></thead><tbody><tr><td><p>HyperSeq library preparation</p></td><td><p>Describe observed barcodes, primers and adjacent fixed bases in the sample sheet. Prefix and suffix positions and IUPAC reference symbols are supported. Synthetic layouts passed regression. Individual kit lots require validation.</p></td></tr><tr><td><p>CygnusBio sequencing</p></td><td><p>Accepts conventional FASTQ and base-called degenerate FASTQ with declared symbol maps. Single-round input is matched by compatible sets. Synchronized observations of the same molecule and coordinate are intersected. Incompatible observations are reported as conflict.</p></td></tr><tr><td><p>Methylation-library adapters</p></td><td><p>Provide the adapter sequences observed in FASTQ, including known variants where needed, for libraries such as EM-seq or bisulfite sequencing. SegPE trims adapter sequences. Kit-specific trimming requires validation and methylation calling takes place downstream.</p></td></tr><tr><td><p>Unique dual indexes (UDI)</p></td><td><p>Register legal I1/I2 pairs and start with exact assignment. Low-quality substitution rescue requires both indexes to independently point to the same sample and is limited by the quality cutoff and total error budget.</p></td></tr><tr><td><p>Unique molecular identifiers (UMI)</p></td><td><p>Use --r1-umi-length N to extract a fixed-length UMI immediately after the matched R1 prefix, or from the start of R1 when only external indexes are used. Sequence and quality are written to umi.tsv for downstream deduplication.</p></td></tr><tr><td><p>Other layouts</p></td><td><p>Supports fixed prefixes and suffixes, single indexes and combinatorial dual indexes. Declare observed restriction sites or linkers for GBS/RAD and amplicon layouts.</p></td></tr></tbody></table></div></section><section id="en-version"><h2>SegPE 0.2.3 and 0.2.4</h2><div class="scroll"><table class="booktabs"><thead><tr><th><p>Operation</p></th><th><p>0.2.3</p></th><th><p>0.2.4</p></th></tr></thead><tbody><tr><td><p>End quality</p></td><td><p>One Phred threshold for both ends.</p></td><td><p>A single value still covers both ends. Q5,Q3 sets them separately. Use 0,20 for 3′ trimming.</p></td></tr><tr><td><p>Window truncation</p></td><td><p>--qual-window shares the terminal threshold.</p></td><td><p>--qual-truncate-window with optional --qual-truncate-q. The window defaults to the 3′ threshold. The former name is accepted.</p></td></tr><tr><td><p>Homopolymer tails</p></td><td><p>Trim both ends; --poly-interrupted bridges an interruption.</p></td><td><p>--poly-end selects the direction. Conservative bridging stops at an outer run already long enough. Aggressive bridging preserves the former behavior.</p></td></tr><tr><td><p>Mate evidence</p></td><td><p>--poly-unresolved single handles inconclusive evidence.</p></td><td><p>--poly-3prime-fallback single-read names the affected end. The former spelling is accepted.</p></td></tr><tr><td><p>Length and threads</p></td><td><p>The adapter command uses --length-offset and --num-threads.</p></td><td><p>Prefer --min-length and --threads. The minimum defaults to 50 nt for the adapter command and 1 nt for layout.</p></td></tr><tr><td><p>Paired inputs</p></td><td><p>A missing R2 could cause single-end fallback.</p></td><td><p>A specified R2 must exist. Merging requires paired input, and a positive merge mismatch percentage requires merging.</p></td></tr><tr><td><p>Word-isolated R1 rescue &amp; self-training</p></td><td><p>--local-radius drops whole samples within distance 2; aliases require offline tables.</p></td><td><p>--isolated-phred-rescue retains unique degree-1 words with 8-base continuous Phred odds, plus optional --auto-readthrough-adapter, --auto-satellite, and --directional-controls.</p></td></tr></tbody></table></div></section><section id="en-compare"><h2>Developer Guide · Algorithm comparison</h2><div class="scroll"><table class="booktabs"><thead><tr><th><p>Tool</p></th><th><p>Shared behavior</p></th><th><p>Differences</p></th></tr></thead><tbody><tr><td><p>Cutadapt</p></td><td><p>Both choose quality trimming boundaries and preserve a contiguous interval.</p></td><td><p>Cutadapt chooses boundaries by cumulative quality score. SegPE stops at the first passing terminal base.</p></td></tr><tr><td><p>fastp / Trimmomatic</p></td><td><p>All scan windows of configurable size and can truncate at internal low quality.</p></td><td><p>fastp cut_right and SegPE can retain the passing prefix of a failed window. Trimmomatic returns no read for a short or immediately failing window. In the recorded internal-quality case all three retained 65 nt.</p></td></tr><tr><td><p>Pheniqs</p></td><td><p>Both support quality-based barcode decisions and an unassigned outcome.</p></td><td><p>PAMLD uses priors, noise, and posterior confidence. SegPE compares likelihood against background and competing candidates. MDD uses distance. The recorded high-recall configurations each correctly assigned 80,000 known reads and accepted 10,000 unknown reads.</p></td></tr><tr><td><p>Flexbar / Ultraplex</p></td><td><p>All constrain barcode candidates by location and error budget.</p></td><td><p>Flexbar aligns in a configured terminal window. Ultraplex can set distinct 5′ and 3′ mismatch budgets. SegPE can index a specified deletion and requires the trim boundary to be resolvable.</p></td></tr><tr><td><p>deML / fastq-multx</p></td><td><p>All evaluate barcode candidates before accepting a sample.</p></td><td><p>deML searches mismatch candidates and scores quality and conflicts. fastq-multx uses the best and second-best distances. SegPE can require likelihood evidence against a neighboring barcode explanation.</p></td></tr><tr><td><p>Bayexer</p></td><td><p>Both can self-extract training labels from short-insert adapter read-through copies in sequencing reads without external spike-in controls.</p></td><td><p>Bayexer trains a substring Naive Bayes / OVA lookup table without an unknown background class or per-read Phred scoring, exiting if no read-through is found. SegPE filters read-through anchors by quality, 1-edit chimera guard, and Wilson lower bound, retains unknown rejection and 8-base Phred rescue, and falls back cleanly when read-through is absent.</p></td></tr></tbody></table></div></section><section id="en-features"><h2>Algorithms that distinguish SegPE in this comparison</h2><div class="scroll"><table class="booktabs"><thead><tr><th><p>Algorithm</p></th><th><p>Decision rule</p></th><th><p>Source entry</p></th></tr></thead><tbody><tr><td><p>Joint barcode deletion and boundary resolution</p></td><td><p>Indexes complete barcodes and variants with a specified deletion. The lookup tracks both sample identity and prefix width. Competing cut positions remain ambiguous even when their sample is the same. A validated rise in quality can inform the boundary.</p></td><td><p>prefix_deletion.rs · Index::call</p></td></tr><tr><td><p>Joint scoring of registered paired barcodes</p></td><td><p>Scores both ends and compares registered pairs with unused pairings, one unrelated end, or two unrelated ends. A pair with insufficient support can be rejected.</p></td><td><p>paired_odds.rs / paired_profile.rs</p></td></tr><tr><td><p>Mate corroboration of short read-through</p></td><td><p>Uses reverse-complement agreement to evaluate candidate insert boundaries and checks the declared adapter prefix. Conservative merging also estimates short-overlap collision risk from flanking base composition.</p></td><td><p>readthrough.rs · boundary / unlikely_random_overlap</p></td></tr><tr><td><p>Mate evidence for retaining natural 3′ tails</p></td><td><p>Looks for unique placement upstream of the candidate boundary and weighs agreement inside the tail by quality. A configurable fallback applies when evidence is inconclusive.</p></td><td><p>utils.rs · mate_poly_end</p></td></tr><tr><td><p>Conservative bridging of one interruption</p></td><td><p>Crosses one substituted base only if the outer run is too short to qualify on its own. Otherwise it stops at the interruption, reducing the risk of trimming adjacent template sequence.</p></td><td><p>utils.rs · terminal_poly / PolyBridge::can_cross</p></td></tr><tr><td><p>Bounded substitution bursts</p></td><td><p>Limits substitutions to a window of adjacent cycles for a validated error pattern, still applies the total error budget, and treats tied candidates as ambiguous.</p></td><td><p>layout.rs · within_substitution_window</p></td></tr><tr><td><p>Word-isolated Phred rescue &amp; read-through self-training</p></td><td><p>Indexes exact and unique degree-1 neighbors in a 65,536-entry table with 8-base continuous Phred odds, masking distance-2 bridge collisions; optionally learns batch-specific aliases from R1 adapter read-through or degree-1 high-Q spikes.</p></td><td><p>isolated_phred.rs · Scorer::build / self_train</p></td></tr></tbody></table></div></section>
 <section id="en-benchmarks">
-  <h2>Competitor Benchmarks, Parameter Selection & Publication Figures</h2>
+  <h2>Benchmarks, Parameter Selection & Figures</h2>
   <p>All numbers below are programmatically loaded from verified single-core Linux benchmarks with validation-frozen thresholds. Every figure exports directly as vector SVG / 300-DPI PNG, and every three-line table exports as CSV or LaTeX <code>booktabs</code>.</p>
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B0. Mode & terminology reference (strict / acc / auto-RT / auto-satellite / directional-controls / PAMLD).</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('en-tbl-glossary', 'SegPE_v024_mode_glossary.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('en-tbl-glossary', 'Table B0. Mode &amp; terminology reference (strict / acc / auto-RT / auto-satellite / directional-controls / PAMLD).')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="en-tbl-glossary">
@@ -9134,10 +9800,6 @@ L 249.691372 279.350104
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B1. Control-free demultiplexing benchmark across shifts, platforms, and unseen panels.</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('en-tbl-demux', 'SegPE_v024_demux_benchmark.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('en-tbl-demux', 'Table B1. Control-free demultiplexing benchmark across shifts, platforms, and unseen panels.')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="en-tbl-demux">
@@ -9149,10 +9811,6 @@ L 249.691372 279.350104
   <div class="table-wrap">
     <div class="table-header-bar">
       <div class="table-caption"><strong>Table B2. Zero-control read-through self-training benchmark (SegPE 0.2.4 auto-RT vs HaisiYi/Bayexer).</strong></div>
-      <div class="table-actions">
-        <button class="btn-export" type="button" onclick="exportTableCSV('en-tbl-bayexer', 'SegPE_v024_vs_Bayexer.csv')">↓ CSV</button>
-        <button class="btn-export" type="button" onclick="copyTableLaTeX('en-tbl-bayexer', 'Table B2. Zero-control read-through self-training benchmark (SegPE 0.2.4 auto-RT vs HaisiYi/Bayexer).')">Copy LaTeX</button>
-      </div>
     </div>
     <div class="scroll">
       <table class="booktabs" id="en-tbl-bayexer">
@@ -9189,10 +9847,11 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 -o assigned</c
   const languageSelect = document.getElementById("language-select");
   const versions = [...document.querySelectorAll("[data-version]")];
   const languages = [...document.querySelectorAll("[data-language]")];
-  const home = { "024": { zh: "v024-zh", en: "en" }, "023": { zh: "v023-zh", en: "v023-en" } };
+  const home = { "025": { zh: "v025-zh", en: "v025-en" }, "024": { zh: "v024-zh", en: "en" }, "023": { zh: "v023-zh", en: "v023-en" } };
+  const verMeta = { "025": ["v0.2.5", "2026-12-09"], "024": ["v0.2.4", "2026-12-05"], "023": ["v0.2.3", "2026-11-28"] };
   function display() {
     const target = document.getElementById(location.hash.slice(1));
-    const version = target?.closest("[data-version]")?.dataset.version || versionSelect.value || "024";
+    const version = target?.closest("[data-version]")?.dataset.version || versionSelect.value || "025";
     const language = target?.closest("[data-language]")?.dataset.language || languageSelect.value || "zh";
     for (const panel of versions) panel.hidden = panel.dataset.version !== version;
     for (const panel of languages) panel.hidden = panel.dataset.language !== language || panel.closest("[data-version]").dataset.version !== version;
@@ -9201,6 +9860,7 @@ segpe layout --inputs inputs.tsv --samples samples.tsv --errors 0 -o assigned</c
     document.documentElement.lang = language === "en" ? "en" : "zh-CN";
     document.getElementById("version-label").textContent = language === "en" ? "Version" : "版本";
     document.getElementById("language-label").textContent = language === "en" ? "Language" : "语言";
+    if (verMeta[version]) { const mv = document.getElementById("meta-version"); const md = document.getElementById("meta-date"); if (mv) mv.innerHTML = "<strong>VERSION:</strong> " + verMeta[version][0]; if (md) md.innerHTML = "<strong>DATE:</strong> " + verMeta[version][1]; }
     if (target) requestAnimationFrame(() => target.scrollIntoView({block: "start"}));
   }
   function go() { location.hash = "#" + home[versionSelect.value][languageSelect.value]; display(); }

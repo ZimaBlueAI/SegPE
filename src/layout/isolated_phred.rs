@@ -55,21 +55,22 @@ impl GateParams {
 }
 
 pub(super) struct Scorer {
-    exact: Box<[u16; 65536]>,
-    isolated: Box<[(u16, u8); 65536]>,
-    learned_alias: Box<[u16; 65536]>,
-    direct_readthrough: Option<([u8; 8], u8)>,
+    width: usize,
+    exact: Vec<u16>,
+    isolated: Vec<(u16, u8)>,
+    learned_alias: Vec<u16>,
+    direct_readthrough: Option<(Vec<u8>, u8)>,
     num: [f64; 94],
     pen: [f64; 94],
     params: GateParams,
 }
 
-fn pack_ascii_8(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 8 {
+fn pack_ascii_w(bytes: &[u8], width: usize) -> Option<usize> {
+    if bytes.len() < width {
         return None;
     }
     let mut key = 0_usize;
-    for &b in &bytes[..8] {
+    for &b in &bytes[..width] {
         let bits = match b.to_ascii_uppercase() {
             b'A' => 0,
             b'C' => 1,
@@ -82,9 +83,9 @@ fn pack_ascii_8(bytes: &[u8]) -> Option<usize> {
     Some(key)
 }
 
-fn hamming_8(mut a: usize, mut b: usize) -> u32 {
+fn hamming_w(mut a: usize, mut b: usize, width: usize) -> u32 {
     let mut d = 0;
-    for _ in 0..8 {
+    for _ in 0..width {
         if (a & 3) != (b & 3) {
             d += 1;
         }
@@ -92,6 +93,40 @@ fn hamming_8(mut a: usize, mut b: usize) -> u32 {
         b >>= 2;
     }
     d
+}
+
+fn resolve_adapter_spec(spec: &str) -> io::Result<Vec<u8>> {
+    let raw = if let Some(path) = spec.strip_prefix("file:") {
+        let text = std::fs::read_to_string(path.trim())
+            .map_err(|e| bad(format!("failed to read --auto-readthrough-adapter {path}: {e}")))?;
+        let mut seq = String::new();
+        let mut in_rec = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('>') {
+                if in_rec && !seq.is_empty() {
+                    break;
+                }
+                in_rec = true;
+                continue;
+            }
+            seq.push_str(trimmed);
+            in_rec = true;
+        }
+        seq
+    } else {
+        spec.trim().to_string()
+    };
+    let clean: Vec<u8> = raw.bytes().map(|b| b.to_ascii_uppercase()).collect();
+    if clean.len() < 8 || !clean.iter().all(|b| b"ACGT".contains(b)) {
+        return Err(bad(
+            "--auto-readthrough-adapter requires at least 8 A/C/G/T bases",
+        ));
+    }
+    Ok(clean)
 }
 
 fn wilson_lower_z2(hits: u64, total: u64) -> f64 {
@@ -104,6 +139,10 @@ fn wilson_lower_z2(hits: u64, total: u64) -> f64 {
 }
 
 impl Scorer {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
     pub fn build(
         table: &[Sample],
         params: GateParams,
@@ -112,21 +151,28 @@ impl Scorer {
         if table.is_empty() || table.len() >= usize::from(u16::MAX - 1) {
             return Err(bad("isolated Phred rescue requires 1..65534 samples"));
         }
-        let mut exact = Box::new([u16::MAX; 65536]);
+        let width = table[0].parts[0].len();
+        if !(4..=10).contains(&width) {
+            return Err(bad(
+                "isolated Phred rescue requires uniform literal 4..=10-base R1 prefixes only",
+            ));
+        }
+        let table_size = 1_usize << (2 * width);
+        let mut exact = vec![u16::MAX; table_size];
         let mut by_name: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
         let mut known_names: HashSet<&str> = HashSet::new();
         for (idx, s) in table.iter().enumerate() {
-            if s.parts[0].len() != 8
+            if s.parts[0].len() != width
                 || !s.parts[0].iter().all(|b| b.is_power_of_two())
                 || s.parts[1..].iter().any(|v| !v.is_empty())
             {
                 return Err(bad(
-                    "isolated Phred rescue requires literal 8-base R1 prefixes only",
+                    "isolated Phred rescue requires uniform literal 4..=10-base R1 prefixes only",
                 ));
             }
             let code = substitutions::pack(&s.parts[0]).unwrap() as usize;
             if exact[code] != u16::MAX && table[exact[code] as usize].name != s.name {
-                return Err(bad("conflicting exact 8-base R1 prefixes in sample sheet"));
+                return Err(bad("conflicting exact R1 prefixes in sample sheet"));
             }
             exact[code] = idx as u16;
             by_name.entry(&s.name).or_default().push((idx, code));
@@ -135,11 +181,11 @@ impl Scorer {
 
         const EMPTY: u16 = u16::MAX;
         const COLLISION: u16 = u16::MAX - 1;
-        let mut isolated = Box::new([(EMPTY, 0_u8); 65536]);
+        let mut isolated = vec![(EMPTY, 0_u8); table_size];
         for (idx, s) in table.iter().enumerate() {
             let code = substitutions::pack(&s.parts[0]).unwrap() as usize;
-            for pos in 0..8_usize {
-                let shift = 2 * (7 - pos);
+            for pos in 0..width {
+                let shift = 2 * (width - 1 - pos);
                 for delta in 1..=3_usize {
                     let nb = code ^ (delta << shift);
                     if exact[nb] != EMPTY {
@@ -155,7 +201,7 @@ impl Scorer {
             }
         }
 
-        let mut learned_alias = Box::new([u16::MAX; 65536]);
+        let mut learned_alias = vec![u16::MAX; table_size];
         if let Some(path) = controls {
             let text = std::fs::read_to_string(path)?;
             let mut ctrl_obs: HashMap<usize, Vec<(u16, u32)>> = HashMap::new();
@@ -169,8 +215,8 @@ impl Scorer {
                 else {
                     return Err(bad("expected control label, barcode and Phred+33"));
                 };
-                if word.len() != 8
-                    || q.len() != 8
+                if word.len() != width
+                    || q.len() != width
                     || !word.bytes().all(|b| b"ACGTacgt".contains(&b))
                     || !q.bytes().all(|v| (33..=126).contains(&v))
                     || !(label == "UNKNOWN" || known_names.contains(label))
@@ -180,7 +226,7 @@ impl Scorer {
                 if q.bytes().any(|v| v < 63) {
                     continue;
                 }
-                let obs_key = pack_ascii_8(word.as_bytes()).unwrap();
+                let obs_key = pack_ascii_w(word.as_bytes(), width).unwrap();
                 if exact[obs_key] != EMPTY {
                     continue;
                 }
@@ -195,7 +241,7 @@ impl Scorer {
                 }
                 if let Some(rows) = by_name.get(label) {
                     if let Some(&(sample_idx, _)) =
-                        rows.iter().find(|&&(_, ref_code)| hamming_8(obs_key, ref_code) == 1)
+                        rows.iter().find(|&&(_, ref_code)| hamming_w(obs_key, ref_code, width) == 1)
                     {
                         let bucket = ctrl_obs.entry(obs_key).or_default();
                         if let Some(entry) = bucket.iter_mut().find(|x| x.0 == sample_idx as u16) {
@@ -228,6 +274,7 @@ impl Scorer {
         });
 
         Ok(Self {
+            width,
             exact,
             isolated,
             learned_alias,
@@ -259,15 +306,12 @@ impl Scorer {
         adapter_seq: Option<&str>,
         satellite: bool,
     ) -> io::Result<()> {
-        let suffix: Option<[u8; 8]> = match adapter_seq {
+        let width = self.width;
+        let table_size = self.exact.len();
+        let suffix: Option<Vec<u8>> = match adapter_seq {
             Some(s) => {
-                let clean: Vec<u8> = s.bytes().map(|b| b.to_ascii_uppercase()).collect();
-                if clean.len() < 8 || !clean.iter().all(|b| b"ACGT".contains(b)) {
-                    return Err(bad(
-                        "--auto-readthrough-adapter requires at least 8 A/C/G/T bases",
-                    ));
-                }
-                Some(clean[clean.len() - 8..].try_into().unwrap())
+                let clean = resolve_adapter_spec(s)?;
+                Some(clean[clean.len() - 8..].to_vec())
             }
             None => None,
         };
@@ -280,17 +324,17 @@ impl Scorer {
             .map(|s| substitutions::pack(&s.parts[0]).unwrap() as usize)
             .collect();
         let mut exact_hq = vec![0_u64; table.len()];
-        let mut iso_hq = vec![0_u32; 65536];
+        let mut iso_hq = vec![0_u32; table_size];
         let mut rt_obs: HashMap<usize, Vec<(u16, u32)>> = HashMap::new();
 
         while record(reader, &mut raw, &mut plus)? {
-            if raw.seq.len() < 8 || raw.qual.len() < 8 {
+            if raw.seq.len() < width || raw.qual.len() < width {
                 continue;
             }
-            let Some(obs_key) = pack_ascii_8(&raw.seq[..8]) else {
+            let Some(obs_key) = pack_ascii_w(&raw.seq[..width], width) else {
                 continue;
             };
-            let hq_obs = raw.qual[..8].iter().all(|&q| q >= 63);
+            let hq_obs = raw.qual[..width].iter().all(|&q| q >= 63);
             if hq_obs {
                 let ex = self.exact[obs_key];
                 if ex != u16::MAX {
@@ -301,18 +345,19 @@ impl Scorer {
             }
 
             if let Some(f) = &finder {
-                if raw.seq.len() >= 24 {
-                    if let Some(pos) = f.find(&raw.seq[8..]) {
-                        let idx_start = 8 + pos + 8;
-                        if idx_start + 8 <= raw.seq.len()
-                            && raw.qual[idx_start..idx_start + 8].iter().all(|&q| q >= 53)
+                let suf_len = suffix.as_ref().unwrap().len();
+                if raw.seq.len() >= 2 * width + suf_len {
+                    if let Some(pos) = f.find(&raw.seq[width..]) {
+                        let idx_start = width + pos + suf_len;
+                        if idx_start + width <= raw.seq.len()
+                            && raw.qual[idx_start..idx_start + width].iter().all(|&q| q >= 53)
                         {
                             if let Some(anchor_key) =
-                                pack_ascii_8(&raw.seq[idx_start..idx_start + 8])
+                                pack_ascii_w(&raw.seq[idx_start..idx_start + width], width)
                             {
                                 let true_sample = self.exact[anchor_key];
                                 if true_sample != u16::MAX && obs_key != anchor_key && hq_obs {
-                                    if hamming_8(obs_key, sample_codes[true_sample as usize]) == 1 {
+                                    if hamming_w(obs_key, sample_codes[true_sample as usize], width) == 1 {
                                         let bucket = rt_obs.entry(obs_key).or_default();
                                         if let Some(entry) =
                                             bucket.iter_mut().find(|x| x.0 == true_sample)
@@ -339,18 +384,18 @@ impl Scorer {
             }
         }
         if let Some(suf) = suffix {
-            self.direct_readthrough = Some((suf.map(mask), 53));
+            self.direct_readthrough = Some((suf.into_iter().map(mask).collect(), 53));
         }
 
         if satellite {
-            let mut bg_counts: Vec<u32> = (0..65536)
+            let mut bg_counts: Vec<u32> = (0..table_size)
                 .filter(|&k| self.isolated[k].0 < u16::MAX - 1)
                 .map(|k| iso_hq[k])
                 .collect();
             if !bg_counts.is_empty() {
                 bg_counts.sort_unstable();
                 let q75 = u64::from(bg_counts[(bg_counts.len() * 3) / 4]).max(2);
-                for key in 0..65536 {
+                for key in 0..table_size {
                     if self.learned_alias[key] != u16::MAX {
                         continue;
                     }
@@ -374,7 +419,7 @@ impl Scorer {
             return None;
         }
         let pos = pos_u8 as usize;
-        let q_slice = qual.get(..8)?;
+        let q_slice = qual.get(..self.width)?;
         let mut pen_sum = 0.0_f64;
         for (j, &raw_q) in q_slice.iter().enumerate() {
             if j != pos {
@@ -395,24 +440,26 @@ impl Scorer {
 
     #[inline]
     pub fn classify(&self, seq: &[u8], qual: &[u8]) -> Option<usize> {
-        let key = substitutions::pack(seq.get(..8)?)? as usize;
+        let w = self.width;
+        let key = substitutions::pack(seq.get(..w)?)? as usize;
         let ex = self.exact[key];
         if ex != u16::MAX {
             return Some(ex as usize);
         }
         if let Some((suf_masks, min_q)) = &self.direct_readthrough {
-            if seq.len() >= 24 {
-                if let Some(pos) = memmem::find(&seq[8..], suf_masks) {
-                    let idx_start = 8 + pos + 8;
-                    if idx_start + 8 <= seq.len()
-                        && qual[idx_start..idx_start + 8].iter().all(|&q| q >= *min_q)
+            let suf_len = suf_masks.len();
+            if seq.len() >= 2 * w + suf_len {
+                if let Some(pos) = memmem::find(&seq[w..], suf_masks) {
+                    let idx_start = w + pos + suf_len;
+                    if idx_start + w <= seq.len()
+                        && qual[idx_start..idx_start + w].iter().all(|&q| q >= *min_q)
                     {
                         if let Some(anchor_key) =
-                            substitutions::pack(&seq[idx_start..idx_start + 8])
+                            substitutions::pack(&seq[idx_start..idx_start + w])
                         {
                             let anchor_key = anchor_key as usize;
                             let true_sample = self.exact[anchor_key];
-                            if true_sample != u16::MAX && hamming_8(key, anchor_key) <= 1 {
+                            if true_sample != u16::MAX && hamming_w(key, anchor_key, w) <= 1 {
                                 return Some(true_sample as usize);
                             }
                         }
@@ -421,7 +468,7 @@ impl Scorer {
             }
         }
         let alias = self.learned_alias[key];
-        if alias != u16::MAX && qual.get(..8).is_some_and(|qs| qs.iter().all(|&q| q >= 58)) {
+        if alias != u16::MAX && qual.get(..w).is_some_and(|qs| qs.iter().all(|&q| q >= 58)) {
             return Some(alias as usize);
         }
         self.lookup_isolated(key, qual)

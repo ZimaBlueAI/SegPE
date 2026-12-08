@@ -1,6 +1,6 @@
 [package]
 name = "segpe"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 authors = ["BENM(Binxiao Feng) (c) ZimaBlueAI"]
 rust-version = "1.100.0"
@@ -25,8 +25,7 @@ default = ["mimalloc"]
 cuda = ["dep:cudarc"]
 # Optional GPU backend. Off by default: it only pays off for adapter sets too
 # large to index on the CPU (see src/gpu.rs). wgpu targets Vulkan on Linux and
-# Windows, DX12 on Windows and Metal on macOS, so one backend covers RTX-class
-# cards, GB10 and Apple M-series.
+# Windows, DX12 on Windows, and Metal on macOS.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 # Enable SSE2
